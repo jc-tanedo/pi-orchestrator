@@ -1,0 +1,9 @@
+{
+  "name": "pi-orchestrator",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "keywords": ["pi-package"],
+  "pi": { "extensions": ["./index.js"] },
+  "scripts": { "test": "node --test test/*.test.mjs" }
+}
