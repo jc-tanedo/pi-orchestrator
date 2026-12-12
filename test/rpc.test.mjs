@@ -1,16 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 
-function session(t, script = []) {
+function session(t, script = [], mode = 'auto') {
   const home = mkdtempSync(join(tmpdir(), 'orchestrator-test-'))
+  const modeFile = join(home, 'execution-mode.json')
+  writeFileSync(modeFile, JSON.stringify({ mode }))
   const child = spawn('pi', ['--mode', 'rpc', '--no-session', '-ne', '-e', resolve('index.js'), '-e', resolve('test/models.js')], {
     cwd: home, timeout: 20000, stdio: ['pipe', 'pipe', 'inherit'],
-    env: { SCRIPT: JSON.stringify(script), PATH: process.env.PATH, HOME: home, PI_CODING_AGENT_DIR: join(home, 'agent'), PI_SKIP_VERSION_CHECK: '1' },
+    env: { SCRIPT: JSON.stringify(script), PATH: process.env.PATH, HOME: home, PI_CODING_AGENT_DIR: join(home, 'agent'), PI_ORCHESTRATOR_MODE_FILE: modeFile, PI_SKIP_VERSION_CHECK: '1' },
   })
   t.after(() => child.stdin.end())
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
@@ -24,6 +26,7 @@ function session(t, script = []) {
       if (event.type === 'message_end') messages.push(event.message)
       if (type === 'prompt') {
         if (event.type === 'agent_settled') return messages.splice(0)
+        if (event.command === 'prompt' && event.success && event.data?.disposition === 'handled') return { handled: true }
         if (event.success === true) continue
       }
       if (event.command !== type) continue
@@ -36,33 +39,87 @@ function session(t, script = []) {
 test('Paseo can list and select all three orchestrators via Pi RPC', async t => {
   const rpc = session(t)
   const provider = 'orchestrator'
+  const { commands } = await rpc('get_commands')
+  assert(commands.some(command => command.name === 'orchestrator-refresh'))
+  assert(commands.some(command => command.name === 'orchestrator-mode'))
   const { models } = await rpc('get_available_models')
-  const ids = models.filter(m => m.provider === provider).map(m => m.id).sort()
+  const orchestrators = models.filter(m => m.provider === provider)
+  const ids = orchestrators.map(m => m.id).sort()
   assert.deepEqual(ids, ['astra-luna', 'astra-sol', 'sol-luna'])
+  assert.equal(orchestrators.find(model => model.id === 'astra-luna').name, 'Orchestrator (Astra 6.10 → Luna 6)')
   for (const modelId of ids) {
     await rpc('set_model', { provider, modelId })
     const { model } = await rpc('get_state')
     assert.equal(model.provider, provider)
     assert.equal(model.id, modelId)
+    await rpc('set_thinking_level', { level: 'high' })
+    const { levels } = await rpc('get_available_thinking_levels')
+    assert.deepEqual(levels, ['low', 'medium', 'high', 'xhigh', 'max'])
   }
+  assert.deepEqual(await rpc('prompt', { message: '/orchestrator-refresh' }), { handled: true })
 })
 
-async function run(t, modelId, script) {
-  const rpc = session(t, script)
+async function run(t, modelId, script, effort = 'high', mode = 'auto') {
+  const rpc = session(t, script, mode)
   await rpc('set_model', { provider: 'orchestrator', modelId })
+  await rpc('set_thinking_level', { level: effort })
   const messages = await rpc('prompt', { message: 'Test task' })
   assert.equal((await rpc('get_state')).model.id, modelId)
   const replies = messages.filter(m => m.role === 'assistant')
   for (const m of replies) {
     assert(!m.errorMessage, m.errorMessage)
-    assert.equal(JSON.parse(m.content[0].text).effort, 'high')
+    assert.equal(JSON.parse(m.content[0].text).effort, effort)
   }
-  return { messages, routes: replies.map(m => m.model.split('-').at(-1)) }
+  return { messages, routes: replies.map(m => m.model.split('-').at(-1)), modelIds: replies.map(m => JSON.parse(m.content[0].text).model) }
 }
 
+test('model versions stay pinned until the explicit refresh command', async t => {
+  const rpc = session(t, [null, null])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  assert.deepEqual(await rpc('prompt', { message: '/test-add-new-model' }), { handled: true })
+  const beforeRefresh = await rpc('prompt', { message: 'Use the pinned model' })
+  assert.equal(JSON.parse(beforeRefresh.find(m => m.role === 'assistant').content[0].text).model, 'chatgpt/gpt-6.10-astra')
+  assert.deepEqual(await rpc('prompt', { message: '/orchestrator-refresh' }), { handled: true })
+  const { models } = await rpc('get_available_models')
+  assert.equal(models.find(m => m.provider === 'orchestrator' && m.id === 'astra-luna').name, 'Orchestrator (Astra 6.20 → Luna 6)')
+  const afterRefresh = await rpc('prompt', { message: 'Use the refreshed model' })
+  assert.equal(JSON.parse(afterRefresh.find(m => m.role === 'assistant').content[0].text).model, 'chatgpt/gpt-6.20-astra')
+})
+
+test('each pair routes planner, executor and reviewer to the newest stable family models', async t => {
+  const expected = {
+    'astra-luna': ['chatgpt/gpt-6.10-astra', 'chatgpt/gpt-6-luna', 'chatgpt/gpt-6.10-astra'],
+    'sol-luna': ['chatgpt/gpt-6.10-sol', 'chatgpt/gpt-6-luna', 'chatgpt/gpt-6.10-sol'],
+    'astra-sol': ['chatgpt/gpt-6.10-astra', 'chatgpt/gpt-6.10-sol', 'chatgpt/gpt-6.10-astra'],
+  }
+  for (const [pair, modelIds] of Object.entries(expected)) {
+    const { modelIds: routed } = await run(t, pair, [handoff])
+    assert.deepEqual(routed, modelIds)
+  }
+})
+
+test('planner and reviewer speak to the user without exposing internal handoffs', async t => {
+  const { messages } = await run(t, 'astra-luna', [handoff])
+  for (const reply of messages.filter(m => m.role === 'assistant')) {
+    const output = JSON.parse(reply.content[0].text)
+    assert.match(output.system, /Speak as one assistant/)
+    assert.match(output.system, /announce handoffs, internal roles/)
+  }
+})
+
 test('questions stay on the high-effort planner', async t => {
-  const { routes } = await run(t, 'sol-luna', [])
+  const { routes } = await run(t, 'sol-luna', [], 'high')
   assert.deepEqual(routes, ['sol'])
+})
+
+test('all shared effort levels reach planner, executor and reviewer for every pair', async t => {
+  const levels = ['low', 'medium', 'high', 'xhigh', 'max']
+  for (const modelId of ['astra-luna', 'sol-luna', 'astra-sol']) {
+    for (const effort of levels) {
+      const { routes } = await run(t, modelId, [handoff], effort)
+      assert.deepEqual(routes, [modelId.split('-')[0], modelId.split('-')[1], modelId.split('-')[0]])
+    }
+  }
 })
 
 const handoff = { name: 'orchestrator_handoff', args: { report: 'Implement the plan and run checks' } }
@@ -85,10 +142,80 @@ test('planner cannot write even if it attempts a tool call', async t => {
   assert.deepEqual(results.map(m => m.isError), [true, false])
 })
 
-test('two failed tool rounds return to planning, then a revised plan resumes execution', async t => {
+test('a planner that repeats the same failed call stops with explicit feedback', async t => {
   const fail = { name: 'read', args: { path: 'missing.txt' } }
-  const { routes } = await run(t, 'astra-luna', [handoff, fail, fail, handoff])
+  const rpc = session(t, [fail, fail, fail])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const messages = await rpc('prompt', { message: 'Inspect this task' })
+  const errors = messages.filter(m => m.role === 'toolResult' && m.isError)
+  assert.equal(errors.length, 2)
+  assert.match(errors[1].content.map(c => c.text).join(' '), /Repeated failed tool call/)
+  assert.equal(messages.filter(m => m.role === 'toolResult').length, 2)
+  assert.equal(messages.filter(m => m.role === 'assistant').at(-1).stopReason, 'aborted')
+})
+
+test('repeated failed tool calls are stopped and return control to planning', async t => {
+  const fail = { name: 'read', args: { path: 'missing.txt' } }
+  const { routes, messages } = await run(t, 'astra-luna', [handoff, fail, fail, handoff])
   assert.deepEqual(routes, ['astra', 'luna', 'luna', 'astra', 'luna', 'astra'])
+  const toolErrors = messages.filter(m => m.role === 'toolResult' && m.isError)
+  assert.equal(toolErrors.length, 2)
+  assert.match(toolErrors[1].content.map(c => c.text).join(' '), /Repeated failed tool call/)
+})
+
+test('Sequential mode hides parallel dispatch while preserving the planner/executor pair', async t => {
+  const { messages } = await run(t, 'astra-luna', [], 'high', 'sequential')
+  const output = JSON.parse(messages.find(m => m.role === 'assistant').content[0].text)
+  assert(!output.tools.includes('orchestrator_parallel'))
+  assert.match(output.system, /Execution mode is sequential/)
+})
+
+test('the mode command changes runtime mode without changing the virtual model', async t => {
+  const rpc = session(t, [null])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  assert.deepEqual(await rpc('prompt', { message: '/orchestrator-mode sequential' }), { handled: true })
+  const messages = await rpc('prompt', { message: 'Use sequential execution' })
+  const output = JSON.parse(messages.find(m => m.role === 'assistant').content[0].text)
+  assert.match(output.system, /Execution mode is sequential/)
+  assert.equal((await rpc('get_state')).model.id, 'astra-luna')
+})
+
+test('Parallel mode exposes the five-worker tool without changing the planner/executor route', async t => {
+  const { routes, messages } = await run(t, 'astra-luna', [], 'high', 'parallel')
+  const output = JSON.parse(messages.find(m => m.role === 'assistant').content[0].text)
+  assert(output.tools.includes('orchestrator_parallel'))
+  assert.match(output.system, /maximum of 5 fresh workers/)
+  assert.deepEqual(routes, ['astra'])
+})
+
+test('parallel review workers use independent read-only contexts with the pinned executor and effort', async t => {
+  const dispatch = { name: 'orchestrator_parallel', args: { tasks: [
+    { name: 'standards', task: 'Review coding standards', readOnly: true },
+    { name: 'spec', task: 'Review specification', readOnly: true },
+  ] } }
+  const { messages } = await run(t, 'astra-luna', [dispatch, null], 'xhigh', 'parallel')
+  const result = messages.find(m => m.role === 'toolResult' && m.toolName === 'orchestrator_parallel')
+  const output = result.content.map(c => c.text).join(' ')
+  assert.equal(result.isError, false)
+  const workers = output.split('\n\n')
+  assert.equal(workers.length, 2)
+  for (const [index, worker] of workers.entries()) {
+    const splitAt = worker.indexOf('\n')
+    const payload = JSON.parse(worker.slice(splitAt + 1))
+    assert.equal(payload.model, 'chatgpt/gpt-6-luna')
+    assert.equal(payload.effort, 'xhigh')
+    assert.deepEqual(payload.user, [index === 0 ? 'Review coding standards' : 'Review specification'])
+    assert(payload.tools.includes('read'))
+    assert(payload.tools.every(name => ['read', 'grep', 'find', 'ls'].includes(name)))
+  }
+})
+
+test('planner can only dispatch read-only parallel tasks', async t => {
+  const dispatch = { name: 'orchestrator_parallel', args: { tasks: [{ name: 'change', task: 'Edit a file', readOnly: false }] } }
+  const { messages } = await run(t, 'astra-luna', [dispatch], 'high', 'parallel')
+  const result = messages.find(m => m.role === 'toolResult' && m.toolName === 'orchestrator_parallel')
+  assert.equal(result.isError, true)
+  assert.match(result.content.map(c => c.text).join(' '), /planner may dispatch read-only/)
 })
 
 test('after three executor attempts the planner must finish or ask for help', async t => {

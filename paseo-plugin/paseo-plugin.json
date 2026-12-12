@@ -1,0 +1,5 @@
+{
+  "id": "pi-orchestrator-mode",
+  "name": "Pi Orchestrator Mode",
+  "requirements": { "paseo": ">=0.19.1" }
+}

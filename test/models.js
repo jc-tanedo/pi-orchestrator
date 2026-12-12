@@ -3,19 +3,32 @@ import { createAssistantMessageEventStream, getCurrentTools } from '@earendil-wo
 export default function fakeModels(pi) {
   const script = JSON.parse(process.env.SCRIPT)
   let step = 0
-  pi.registerProvider('litellm', {
+  const modelIds = [
+    'gpt-6.3-astra', 'gpt-6.9-astra', 'gpt-6.10-astra', 'gpt-7.0-astra-preview',
+    'gpt-6.2-sol', 'gpt-6.10-sol', 'gpt-7.0-sol-experimental',
+    'gpt-6-luna', 'gpt-7-luna-preview',
+  ]
+  const registerProvider = () => pi.registerProvider('litellm', {
     baseUrl: 'https://unused.invalid',
     apiKey: 'fixture',
     api: 'scripted',
-    models: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6-luna'].map(id => ({
-      id: 'chatgpt/' + id, name: id, reasoning: true, input: ['text'],
+    models: modelIds.map(id => ({
+      id: 'chatgpt/' + id, name: id, reasoning: true,
+      thinkingLevelMap: { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' }, input: ['text'],
       contextWindow: 128000, maxTokens: 4096,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     })),
     streamSimple(model, context, options) {
       const stream = createAssistantMessageEventStream()
       const action = script[step++]
-      const text = JSON.stringify({ effort: options.reasoning, tools: getCurrentTools(context.messages)?.map(t => t.name) })
+      const text = JSON.stringify({
+        effort: options.reasoning,
+        model: model.id,
+        user: context.messages.filter(message => message.role === 'user').flatMap(message => typeof message.content === 'string' ? [message.content] : message.content.filter(item => item.type === 'text').map(item => item.text)),
+        tools: getCurrentTools(context.messages)?.map(t => t.name),
+        system: context.systemPrompt || context.messages.filter(message => message.role === 'system')
+          .map(message => typeof message.content === 'string' ? message.content : JSON.stringify(message.content)).join('\n'),
+      })
       const content = [{ type: 'text', text }]
       if (action) content.push({ type: 'toolCall', id: 'call_' + step, name: action.name, arguments: action.args })
       const message = {
@@ -28,6 +41,15 @@ export default function fakeModels(pi) {
       stream.push({ type: 'done', reason: message.stopReason, message })
       stream.end()
       return stream
+    },
+  })
+
+  registerProvider()
+  pi.registerCommand('test-add-new-model', {
+    description: 'Add a newer Astra fixture model',
+    async handler() {
+      modelIds.push('gpt-6.20-astra')
+      registerProvider()
     },
   })
 }
