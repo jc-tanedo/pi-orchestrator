@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -8,24 +8,36 @@ import { createInterface } from 'node:readline'
 
 function session(t, script = [], mode = 'auto', maxAttempts) {
   const home = mkdtempSync(join(tmpdir(), 'orchestrator-test-'))
+  if (script.some(action => action?.args?.path === 'large.txt')) writeFileSync(join(home, 'large.txt'), 'start' + 'x'.repeat(16000) + 'end')
+  if (script.some(action => action?.args?.command === 'node --test')) {
+    writeFileSync(join(home, 'sample.js'), 'export const value = 1\n')
+    execFileSync('git', ['init', '-q'], { cwd: home })
+    execFileSync('git', ['add', '--', 'sample.js'], { cwd: home })
+  }
   const modeFile = join(home, 'execution-mode.json')
   writeFileSync(modeFile, JSON.stringify({ mode }))
-  const child = spawn('pi', ['--mode', 'rpc', '--no-session', '-ne', '-e', resolve('index.js'), '-e', resolve('test/models.js')], {
+  const child = spawn('pi', ['--mode', 'rpc', '--no-session', '--tools', '+codemode', '-ne', '-e', 'builtin:codemode', '-e', resolve('index.js'), '-e', resolve('test/models.js')], {
     cwd: home, timeout: 20000, stdio: ['pipe', 'pipe', 'inherit'],
     env: { SCRIPT: JSON.stringify(script), PATH: process.env.PATH, HOME: home, PI_CODING_AGENT_DIR: join(home, 'agent'), PI_ORCHESTRATOR_MODE_FILE: modeFile, PI_SKIP_VERSION_CHECK: '1', ...(maxAttempts === undefined ? {} : { PI_ORCHESTRATOR_MAX_ATTEMPTS: String(maxAttempts) }) },
   })
   t.after(() => child.stdin.end())
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
   const messages = []
+  const notifications = []
   return async (type, params = {}) => {
     child.stdin.write(JSON.stringify({ type, ...params }) + '\n')
     while (true) {
       const line = await lines.next()
       assert(!line.done, 'Pi exited before replying to ' + type)
       const event = JSON.parse(line.value)
+      if (event.type === 'extension_ui_request' && event.method === 'notify') notifications.push(event.message)
       if (event.type === 'message_end') messages.push(event.message)
       if (type === 'prompt') {
         if (event.type === 'agent_settled') return messages.splice(0)
+        if (params.message === '/orchestrator-stats json' && event.command === 'prompt') {
+          assert.equal(event.data?.disposition, 'handled')
+          return JSON.parse(notifications.at(-1))
+        }
         if (event.command === 'prompt' && event.success && event.data?.disposition === 'handled') return { handled: true }
         if (event.success === true) continue
       }
@@ -157,20 +169,288 @@ test('Astra/Astra parallel workers use the execution effort in both roles', asyn
   }
 })
 
-test('planner and reviewer speak to the user without exposing internal handoffs', async t => {
+test('each route gets its own instructions and uses the original request for review', async t => {
   const { messages } = await run(t, 'astra-luna', [handoff])
-  for (const reply of messages.filter(m => m.role === 'assistant')) {
-    const output = JSON.parse(reply.content[0].text)
-    assert.match(output.system, /Speak as one assistant/)
-    assert.match(output.system, /announce handoffs, internal roles/)
-    const prompt = output.system.replace(/\s+/g, ' ')
-    assert.match(prompt, /exact files or symbols in scope and explicit non-goals/)
-    assert.match(prompt, /ordered changes and strategy; constraints; checks with expected outcomes/)
-    assert.match(prompt, /Follow it in order and within its stated scope; do not redesign/)
-    assert.match(prompt, /Pass the relevant plan constraints and stop conditions to each worker/)
-    assert.match(prompt, /At the first unexpected error.*stop before further writes, retries, workarounds, or rollback/)
-    assert.match(prompt, /Call orchestrator_handoff alone with the blocked step.*wait for a revised plan/)
+  const prompts = messages.filter(m => m.role === 'assistant').map(m => JSON.parse(m.content[0].text).system)
+  const [planner, executor, reviewer] = prompts
+  for (const prompt of prompts) {
+    assert.match(prompt, /Speak as one assistant/)
+    assert.equal(prompt.match(/You are the (planner|executor|reviewer)/g)?.length, 1)
   }
+  for (const prompt of [planner, reviewer]) {
+    assert.match(prompt, /Bash and Codemode.*read-only/)
+    assert.doesNotMatch(prompt, /^- (write:|edit:|Use (edit|write) )/m)
+  }
+  assert.match(planner, /You are the planner/)
+  assert.match(planner, /complexity/)
+  assert.match(executor, /You are the executor/)
+  assert.match(executor, /routine implementation/)
+  assert.match(executor, /authorization/)
+  assert.match(reviewer, /You are the reviewer/)
+  assert.match(reviewer, /original user request/)
+  assert.match(reviewer, /Reuse.*evidence/)
+})
+
+test('completion hands evidence to review while a blocker returns to planning', async t => {
+  const complete = { name: handoff.name, args: { report: 'Three checks passed', complete: true } }
+  const { messages } = await run(t, 'astra-luna', [handoff, handoff, handoff, complete])
+  const replies = messages.filter(m => m.role === 'assistant')
+  const prompts = replies.map(m => JSON.parse(m.content[0].text).system)
+  assert.match(prompts[2], /You are the planner/)
+  assert.match(prompts[3], /complete=true/)
+  assert.match(prompts[4], /You are the reviewer/)
+  assert.equal(replies.filter(m => m.stopReason === 'stop').length, 1)
+  const result = messages.filter(m => m.role === 'toolResult').at(-1)
+  assert.equal(result.isError, false)
+  assert.doesNotMatch(result.content[0].text, /blocker/)
+})
+
+const routine = { name: 'orchestrator_handoff', args: { report: 'Display the exact value and verify it', fastPath: true } }
+const check = { name: 'bash', args: { command: 'printf inspected' } }
+
+test('benchmark routine execution and ordinary review', async t => {
+  for (const plan of [handoff, routine]) {
+    const rpc = session(t, [plan, check])
+    await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
+    await rpc('set_thinking_level', { level: 'medium' })
+    const messages = await rpc('prompt', { message: 'Inspect the value' })
+    const replies = messages.filter(m => m.role === 'assistant').map(m => JSON.parse(m.content[0].text))
+    const [first, second] = replies.map(r => r.system)
+    let prefix = 0
+    while (prefix < first.length && first[prefix] === second[prefix]) prefix++
+    t.diagnostic('benchmark ' + JSON.stringify({ routine: !!plan.args.fastPath, calls: replies.length, efforts: replies.map(r => r.effort), prefix }))
+    assert(prefix > 1000)
+    assert.deepEqual(replies[1].tools.slice(0, replies[0].tools.length), replies[0].tools)
+    assert.equal(messages.find(m => m.toolName === 'bash').content[0].text.trim(), 'inspected')
+    assert.equal(replies.length, plan.args.fastPath ? 3 : 4)
+    if (plan.args.fastPath) assert.equal(replies.at(-1).effort, 'low')
+  }
+})
+
+test('fast path requires verification and falls back to review after tool errors', async t => {
+  const fail = { name: 'read', args: { path: 'missing.txt' } }
+  for (const script of [[routine], [routine, fail, check]]) {
+    const rpc = session(t, script)
+    await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+    const messages = await rpc('prompt', { message: 'Routine check' })
+    const replies = messages.filter(m => m.role === 'assistant').map(m => JSON.parse(m.content[0].text))
+    assert.match(replies[1].system, /fast path/i)
+    assert.match(replies.at(-1).system, /You are the reviewer/)
+  }
+})
+
+test('adaptive effort is capped by the preset and recovers after failure', async t => {
+  const read = { name: 'read', args: { path: 'execution-mode.json' } }
+  const fail = { name: 'read', args: { path: 'missing.txt' } }
+  const rpc = session(t, [check, null, read, fail, handoff, null, null, read, null])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
+  await rpc('set_thinking_level', { level: 'high' })
+  const efforts = async message => (await rpc('prompt', { message }))
+    .filter(m => m.role === 'assistant').map(m => JSON.parse(m.content[0].text).effort)
+  assert.deepEqual(await efforts('Check git status'), ['low', 'low'])
+  assert.deepEqual(await efforts('Design the interface'), ['max', 'max', 'max', 'high', 'max'])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  await rpc('set_thinking_level', { level: 'low' })
+  assert.deepEqual(await efforts('Investigate'), ['low', 'low'])
+})
+
+test('explicit risk, open decisions and multiple changes override shortcut and cheap review', async t => {
+  const write = path => ({ name: 'write', args: { path, content: 'fixture' } })
+  const read = { name: 'read', args: { path: 'execution-mode.json' } }
+  for (const [extra, work] of [
+    [{ risk: 'high' }, [read]], [{ decisions: ['Which API?'] }, [read]],
+    [{ uncertainty: 'legacy compatibility' }, [read]], [{}, [write('a.js'), write('b.js'), read]],
+  ]) {
+    const plan = { name: handoff.name, args: { ...routine.args, ...extra } }
+    const done = { name: handoff.name, args: { complete: true, report: 'Checked', evidence } }
+    const rpc = session(t, [plan, ...work, done])
+    await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
+    await rpc('set_thinking_level', { level: 'high' })
+    const messages = await rpc('prompt', { message: 'Apply the change' })
+    const replies = messages.filter(m => m.role === 'assistant').map(m => JSON.parse(m.content[0].text))
+    assert.equal(replies.at(-2).effort, 'high')
+    assert.equal(replies.at(-1).effort, 'max')
+    assert.match(replies.at(-1).system, /You are the reviewer/)
+  }
+})
+
+test('explicitly requested standalone tests run directly but extra scope stays with planning', async t => {
+  const command = 'node --test'
+  const rpc = session(t, [{ name: 'bash', args: { command } }, null, null])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const messages = await rpc('prompt', { message: 'Run node --test' })
+  const replies = messages.filter(m => m.role === 'assistant').map(m => JSON.parse(m.content[0].text))
+  assert.equal(replies.length, 2)
+  assert(replies.every(r => r.model.endsWith('-luna') && !r.tools.includes('write')))
+  assert.match(replies[0].system, /node --test/)
+  const complex = await rpc('prompt', { message: 'Run node --test and design an authentication migration' })
+  const planner = JSON.parse(complex.find(m => m.role === 'assistant').content[0].text)
+  assert(planner.model.endsWith('-astra'))
+  assert.match(planner.system, /investigate/i)
+})
+
+test('direct tests reject other shell commands and fall back to planning', async t => {
+  const rpc = session(t, [check, null])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const messages = await rpc('prompt', { message: 'Run npm test' })
+  assert.equal(messages.find(m => m.role === 'toolResult').isError, true)
+  assert.match(JSON.parse(messages.at(-1).content[0].text).system, /You are the planner/)
+})
+
+const evidence = {
+  routine: true, changes: ['config'], acceptanceCriteria: ['value matches'], verification: ['checked value'],
+  unverified: [], risks: [], blockers: [],
+}
+
+test('structured reports route gaps to full review and blockers to replanning', async t => {
+  for (const [extra, expected, role] of [
+    [{}, 'low', 'reviewer'], [{ routine: false }, 'xhigh', 'reviewer'], [{ risks: ['migration'] }, 'xhigh', 'reviewer'],
+    [{ unverified: ['UI'] }, 'xhigh', 'reviewer'], [{ verification: [] }, 'xhigh', 'reviewer'],
+    [{ blockers: ['missing permission'] }, 'xhigh', 'planner'],
+  ]) {
+    const complete = { name: handoff.name, args: { complete: true, report: 'Checks', evidence: { ...evidence, ...extra } } }
+    const rpc = session(t, [handoff, complete])
+    await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
+    await rpc('set_thinking_level', { level: 'medium' })
+    const messages = await rpc('prompt', { message: 'Inspect the value' })
+    const last = JSON.parse(messages.at(-1).content[0].text)
+    assert.equal(last.effort, expected)
+    assert(last.system.includes('You are the ' + role))
+    assert.deepEqual(last.evidence, { ...evidence, ...extra })
+  }
+})
+
+test('stale inspection output shrinks only in the projection and defers to ACP', async t => {
+  const read = { name: 'read', args: { path: 'large.txt' } }
+  for (const acp of [false, true]) {
+    const rpc = session(t, [read, null, null, null])
+    if (acp) await rpc('prompt', { message: '/test-enable-acp' })
+    await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+    const reply = async message => JSON.parse((await rpc('prompt', { message })).at(-1).content[0].text)
+    assert((await reply('Inspect file')).readSize > 16000)
+    assert((await reply('Follow up')).readSize > 16000)
+    const older = await reply('New work')
+    assert.deepEqual(older.user, ['Inspect file', 'Follow up', 'New work'])
+    assert(acp ? older.readSize > 16000 : older.readSize < 4096)
+    if (!acp) assert(older.trimmed)
+    await rpc('set_model', { provider: 'litellm', modelId: 'chatgpt/gpt-6.2-sol' })
+    assert((await reply('Normal mode')).readSize > 16000)
+  }
+})
+
+test('older completed plans are shortened while completion evidence stays intact', async t => {
+  const plan = { name: handoff.name, args: { report: 'Implement ' + 'step '.repeat(1000) } }
+  const done = { name: handoff.name, args: { complete: true, report: 'Verified', evidence } }
+  const rpc = session(t, [plan, done, null, null, null])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const reply = async message => JSON.parse((await rpc('prompt', { message })).at(-1).content[0].text)
+  assert((await reply('Implement')).planSize > 5000)
+  assert((await reply('Follow up')).planSize > 5000)
+  const older = await reply('Other work')
+  assert(older.planSize < 2048)
+  assert.deepEqual(older.completedEvidence, evidence)
+  await rpc('set_model', { provider: 'litellm', modelId: 'chatgpt/gpt-6.2-sol' })
+  assert((await reply('Normal mode')).planSize > 5000)
+})
+
+test('a failed verification prevents reduced review effort despite a routine report', async t => {
+  const fail = { name: 'bash', args: { command: 'exit 1' } }
+  const done = { name: handoff.name, args: { complete: true, report: 'Verified', evidence } }
+  const rpc = session(t, [handoff, fail, done])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
+  await rpc('set_thinking_level', { level: 'medium' })
+  const messages = await rpc('prompt', { message: 'Inspect the value' })
+  assert.equal(JSON.parse(messages.at(-1).content[0].text).effort, 'xhigh')
+})
+
+test('successful checks can be reused after documentation edits but go stale after source changes', async t => {
+  const tests = { name: 'bash', args: { command: 'node --test' } }
+  const docs = { name: 'write', args: { path: 'README.md', content: 'Notes' } }
+  const edit = { name: 'edit', args: { path: 'sample.js', edits: [
+    { oldText: 'value = 1', newText: 'value = 2' },
+  ] } }
+  const done = { name: handoff.name, args: { complete: true, report: 'Changed value', evidence } }
+  const rpc = session(t, [handoff, tests, docs, edit, done])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
+  const messages = await rpc('prompt', { message: 'Apply the change' })
+  const results = messages.filter(m => m.role === 'toolResult')
+  assert(results.every(m => !m.isError))
+  const output = results.map(m => m.content.map(c => c.text).join(' '))
+  assert.match(output[2], /node --test.*reuse/i)
+  assert.match(output[3], /node --test.*stale/i)
+  assert.match(output[4], /node --test.*stale/i)
+  assert.match(output[4], /sample.js/)
+  assert.match(output[4], /-.*value = 1/)
+  assert.match(output[4], /\+.*value = 2/)
+  assert.match(output[4], /README.md/)
+  assert.match(JSON.parse(messages.at(-1).content[0].text).system, /diff/i)
+})
+
+test('review reports shell-side changes as stale, and rerunning refreshes evidence', async t => {
+  const tests = { name: 'bash', args: { command: 'node --test' } }
+  const change = { name: 'bash', args: { command: 'printf changed > sample.js' } }
+  const done = { name: handoff.name, args: { complete: true, report: 'Complete', evidence } }
+  for (const rerun of [false, true]) {
+    const rpc = session(t, [handoff, tests, change, ...(rerun ? [tests] : []), done])
+    await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
+    const messages = await rpc('prompt', { message: 'Update sample' })
+    const review = messages.filter(m => m.role === 'toolResult').at(-1)
+    assert.match(review.content[0].text, rerun ? /node --test.*reuse/i : /node --test.*stale/i)
+    assert.match(review.content[0].text, /sample.js/)
+  }
+})
+
+test('stale checks cancel the shortcut and plain completion still includes review evidence', async t => {
+  const tests = { name: 'bash', args: { command: 'node --test' } }
+  const write = { name: 'write', args: { path: 'sample.js', content: 'export const value = 2' } }
+  const rpc = session(t, [routine, tests, write, check, null, null])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const messages = await rpc('prompt', { message: 'Small change' })
+  const replies = messages.filter(m => m.role === 'assistant').map(m => JSON.parse(m.content[0].text))
+  assert.match(replies.at(-1).system, /You are the reviewer/)
+  assert(replies.at(-1).user.some(text => /node --test.*stale/.test(text)))
+})
+
+test('shell-side edits invalidate fast-path verification before finishing', async t => {
+  const tests = { name: 'bash', args: { command: 'node --test' } }
+  const change = { name: 'bash', args: { command: 'printf changed > sample.js' } }
+  const rpc = session(t, [routine, tests, change, null, null])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const messages = await rpc('prompt', { message: 'Small change' })
+  assert.match(JSON.parse(messages.at(-1).content[0].text).system, /You are the reviewer/)
+})
+
+test('direct execution without a tool result restores reviewer instructions', async t => {
+  const rpc = session(t, [null, null])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const messages = await rpc('prompt', { message: 'Run npm test' })
+  assert.match(JSON.parse(messages.at(-1).content[0].text).system, /You are the reviewer/)
+})
+
+test('stats capture usage, role timing, blocks and cumulative pair/preset totals', async t => {
+  const write = { name: 'write', args: { path: 'example.txt', content: 'fixture' } }
+  const rpc = session(t, [write, handoff, null, null, null, null])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
+  await rpc('set_thinking_level', { level: 'medium' })
+  const stats = () => rpc('prompt', { message: '/orchestrator-stats json' })
+  await rpc('prompt', { message: 'Work' })
+  const { last } = await stats()
+  assert.equal(last.calls, 4)
+  assert.equal(last.handoffs, 1)
+  assert.equal(last.blocked, 1)
+  assert.equal(last.failures, 1)
+  assert.equal(last.cacheHitRate, 0.75)
+  assert.equal(last.reasoning, 4)
+  assert(last.durationMs > 0)
+  assert.deepEqual(Object.values(last.phases).map(p => p.calls), [2, 1, 1])
+  assert(Object.values(last.phases).every(p => p.durationMs >= 0))
+  await rpc('prompt', { message: 'Second request' })
+  await rpc('set_thinking_level', { level: 'low' })
+  await rpc('prompt', { message: 'Third request' })
+  const { totals } = await stats()
+  assert.equal(totals['astra-astra/medium'].requests, 2)
+  assert.equal(totals['astra-astra/medium'].calls, 5)
+  assert.equal(totals['astra-astra/low'].calls, 1)
 })
 
 test('questions stay on the high-effort planner', async t => {
@@ -200,6 +480,31 @@ for (const pair of ['astra-luna', 'sol-luna', 'astra-sol']) {
     assert.equal(messages.find(m => m.role === 'toolResult').isError, false)
   })
 }
+
+test('planner and reviewer can inspect via Bash and Codemode while only executor sees edit tools', async t => {
+  const bash = { name: 'bash', args: { command: 'printf inspected' } }
+  const code = { name: 'codemode', args: { code: "text(await tools.bash({ command: 'printf inspected' }))" } }
+  const { messages } = await run(t, 'astra-luna', [bash, code, handoff, null, bash, code])
+  const inspections = messages.filter(m => m.role === 'toolResult' && ['bash', 'codemode'].includes(m.toolName))
+  assert.equal(inspections.length, 4)
+  for (const result of inspections) {
+    assert.match(result.content.map(c => c.text).join(' '), /inspected/)
+    assert.equal(result.isError, false)
+  }
+  const replies = messages.filter(m => m.role === 'assistant').map(m => JSON.parse(m.content[0].text))
+  for (const [i, reply] of replies.entries()) {
+    assert(reply.tools.includes('bash') && reply.tools.includes('codemode'))
+    for (const name of ['edit', 'write']) assert.equal(reply.tools.includes(name), i === 3)
+  }
+})
+
+test('Codemode cannot invoke the write tool during planning or review', async t => {
+  const write = { name: 'codemode', args: { code: "await tools.write({ path: 'example.txt', content: 'fixture' })" } }
+  const { messages } = await run(t, 'astra-luna', [write, handoff, null, write])
+  const results = messages.filter(m => m.role === 'toolResult' && m.toolName === 'codemode')
+  assert.equal(results.length, 2)
+  for (const result of results) assert.match(result.content.map(c => c.text).join(' '), /read-only|not available|not a function/i)
+})
 
 test('planner cannot write even if it attempts a tool call', async t => {
   const write = { name: 'write', args: { path: 'example.txt', content: 'fixture' } }
@@ -278,6 +583,53 @@ test('parallel review workers use independent read-only contexts with the pinned
   }
 })
 
+test('execution workers have bounded autonomy and report verification', async t => {
+  const dispatch = { name: 'orchestrator_parallel', args: { tasks: [{ name: 'change', task: 'Implement within scope' }] } }
+  const { messages } = await run(t, 'astra-luna', [handoff, dispatch])
+  const result = messages.find(m => m.role === 'toolResult' && m.toolName === dispatch.name)
+  const worker = JSON.parse(result.content[0].text.split('\n')[1])
+  assert.match(worker.system, /routine implementation/)
+  assert.match(worker.system, /verification/)
+  assert.match(worker.system, /Do not delegate/)
+  assert(worker.tools.includes('edit'))
+})
+
+test('parallel tasks share bounded facts and see only their own files and deliverables', async t => {
+  const dispatch = { name: 'orchestrator_parallel', args: {
+    sharedContext: 'Reuse the existing parser. No dependency changes.',
+    tasks: [
+      { name: 'first', task: 'Implement', files: ['one.js'], deliverable: 'parser test' },
+      { name: 'second', task: 'Document', files: ['two.md'], deliverable: 'usage example' },
+    ],
+  } }
+  const rpc = session(t, [handoff, dispatch, null, null])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const messages = await rpc('prompt', { message: 'Two changes' })
+  const result = messages.find(m => m.toolName === dispatch.name)
+  const replies = result.content[0].text.split('\n').filter(line => line.startsWith('{')).map(JSON.parse)
+  assert.equal(replies.length, 2)
+  for (const [i, reply] of replies.entries()) {
+    const own = dispatch.args.tasks[i]
+    assert(reply.user[0].includes(dispatch.args.sharedContext))
+    assert(reply.user[0].includes(own.files[0]) && reply.user[0].includes(own.deliverable))
+    assert(!reply.user[0].includes(dispatch.args.tasks[1 - i].files[0]))
+  }
+  const { last } = await rpc('prompt', { message: '/orchestrator-stats json' })
+  assert.equal(last.workerCalls, 2)
+  assert.equal(last.calls, 6)
+})
+
+test('parallel editing rejects overlapping file ownership before workers start', async t => {
+  const dispatch = { name: 'orchestrator_parallel', args: { tasks: [
+    { name: 'one', task: 'Implement', files: ['src/one.js'] },
+    { name: 'two', task: 'Document', files: ['./src/one.js'] },
+  ] } }
+  const { messages } = await run(t, 'astra-luna', [handoff, dispatch])
+  const result = messages.find(m => m.toolName === dispatch.name)
+  assert.equal(result.isError, true)
+  assert.match(result.content[0].text, /disjoint/)
+})
+
 test('planner can only dispatch read-only parallel tasks', async t => {
   const dispatch = { name: 'orchestrator_parallel', args: { tasks: [{ name: 'change', task: 'Edit a file', readOnly: false }] } }
   const { messages } = await run(t, 'astra-luna', [dispatch], 'high', 'parallel')
@@ -286,8 +638,29 @@ test('planner can only dispatch read-only parallel tasks', async t => {
   assert.match(result.content.map(c => c.text).join(' '), /planner may dispatch read-only/)
 })
 
+const plans = count => Array.from({ length: count }, (_, i) => ({
+  name: handoff.name, args: { report: 'Approach ' + i },
+}))
+
+test('stalled execution rejects recycled plans but accepts a new approach', async t => {
+  const blocked = { name: handoff.name, args: { report: 'Missing prerequisite' } }
+  const duplicate = { name: handoff.name, args: { report: '  Implement the plan   and run checks. ' } }
+  const revised = { name: handoff.name, args: { report: 'Use the supported alternate API' } }
+  const { messages } = await run(t, 'astra-luna', [handoff, blocked, handoff, blocked, duplicate, revised])
+  const results = messages.filter(m => m.role === 'toolResult')
+  assert.deepEqual(results.map(r => r.isError), [false, false, false, false, true, false])
+  assert.match(results[4].content[0].text, /different approach/)
+})
+
+test('equivalent errors across attempts prompt a strategy change', async t => {
+  const fail = { name: 'read', args: { path: 'missing.txt' } }
+  const { messages } = await run(t, 'astra-luna', [handoff, fail, handoff, handoff, fail, handoff])
+  const last = JSON.parse(messages.at(-1).content[0].text)
+  assert.match(last.system, /different approach/)
+})
+
 test('execution attempts are unlimited by default', async t => {
-  const rpc = session(t, Array(8).fill(handoff))
+  const rpc = session(t, plans(8))
   await rpc('set_model', { provider: 'orchestrator', modelId: 'sol-luna' })
   const messages = await rpc('prompt', { message: 'Keep handing off' })
   const routes = messages.filter(m => m.role === 'assistant').map(m => m.model.split('-').at(-1))
@@ -296,7 +669,7 @@ test('execution attempts are unlimited by default', async t => {
 })
 
 test('the environment variable configures the maximum execution attempts', async t => {
-  const rpc = session(t, Array(7).fill(handoff), 'auto', 3)
+  const rpc = session(t, plans(7), 'auto', 3)
   await rpc('set_model', { provider: 'orchestrator', modelId: 'sol-luna' })
   const messages = await rpc('prompt', { message: 'Stop at three attempts' })
   const routes = messages.filter(m => m.role === 'assistant').map(m => m.model.split('-').at(-1))
@@ -322,7 +695,7 @@ test('the limit command configures a cap, ignores invalid input, and resets atte
 })
 
 test('the limit command can remove the current cap', async t => {
-  const rpc = session(t, Array(8).fill(handoff))
+  const rpc = session(t, plans(8))
   await rpc('set_model', { provider: 'orchestrator', modelId: 'sol-luna' })
   assert.deepEqual(await rpc('prompt', { message: '/orchestrator-limit 1' }), { handled: true })
   assert.deepEqual(await rpc('prompt', { message: '/orchestrator-limit unlimited' }), { handled: true })

@@ -1,9 +1,9 @@
 {
   "name": "pi-orchestrator",
-  "version": "0.1.0",
+  "version": "0.2.0-experimental.1",
   "private": true,
   "type": "module",
   "keywords": ["pi-package"],
   "pi": { "extensions": ["./index.js"] },
-  "scripts": { "test": "node --test test/*.test.mjs" }
+  "scripts": { "evaluate": "node benchmark.mjs", "test": "node --test test/*.test.mjs" }
 }

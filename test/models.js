@@ -1,4 +1,4 @@
-import { createAssistantMessageEventStream, getCurrentTools } from '@earendil-works/pi-ai'
+import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools } from '@earendil-works/pi-ai'
 
 export default function fakeModels(pi) {
   const script = JSON.parse(process.env.SCRIPT)
@@ -21,7 +21,8 @@ export default function fakeModels(pi) {
     })),
     streamSimple(model, context, options) {
       const stream = createAssistantMessageEventStream()
-      const action = script[step++]
+      const stepData = script[step++]
+      const action = stepData?.name ? stepData : null
       const sessionLabel = options.sessionId
         ? sessionLabels.get(options.sessionId) ?? `session-${sessionLabels.size + 1}`
         : null
@@ -31,21 +32,28 @@ export default function fakeModels(pi) {
       try {
         previousSessionLabel = JSON.parse(previousAssistant.content.find(item => item.type === 'text')?.text ?? 'null').sessionLabel ?? null
       } catch {}
-      const text = JSON.stringify({
+      const read = context.messages.find(m => m.role === 'toolResult' && m.toolName === 'read')?.content[0]?.text
+      const transfers = context.messages.filter(m => m.role === 'assistant')
+        .flatMap(m => m.content.filter(c => c.type === 'toolCall' && c.name === 'orchestrator_handoff'))
+      const text = stepData?.answer ?? JSON.stringify({
+        planSize: transfers[0]?.arguments.report?.length,
+        completedEvidence: transfers.find(c => c.arguments.complete)?.arguments.evidence,
+        readSize: read?.length,
+        trimmed: read?.includes('omitted from older inspection'),
         sessionLabel,
         previousSessionLabel,
         effort: options.reasoning,
+        evidence: previousAssistant?.content.find(c => c.type === 'toolCall')?.arguments?.evidence,
         model: model.id,
         user: context.messages.filter(message => message.role === 'user').flatMap(message => typeof message.content === 'string' ? [message.content] : message.content.filter(item => item.type === 'text').map(item => item.text)),
         tools: getCurrentTools(context.messages)?.map(t => t.name),
-        system: context.systemPrompt || context.messages.filter(message => message.role === 'system')
-          .map(message => typeof message.content === 'string' ? message.content : JSON.stringify(message.content)).join('\n'),
+        system: context.systemPrompt || getCurrentSystemPrompt(context.messages),
       })
       const content = [{ type: 'text', text }]
       if (action) content.push({ type: 'toolCall', id: 'call_' + step, name: action.name, arguments: action.args })
       const message = {
         role: 'assistant', api: model.api, provider: model.provider, model: model.id, content,
-        usage: { input: 1, output: 1, totalTokens: 2, cacheRead: 0, cacheWrite: 0,
+        usage: { input: 1, output: 1, reasoning: 1, totalTokens: 5, cacheRead: 3, cacheWrite: 0,
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
         stopReason: action ? 'toolUse' : 'stop', timestamp: Date.now(),
       }
@@ -57,6 +65,9 @@ export default function fakeModels(pi) {
   })
 
   registerProvider()
+  pi.registerCommand('test-enable-acp', {
+    async handler() { pi.registerCommand('acp', { async handler() {} }) },
+  })
   pi.registerCommand('test-add-new-model', {
     description: 'Add a newer Astra fixture model',
     async handler() {
