@@ -1,5 +1,10 @@
 # Pi Orchestrator
 
+> [!WARNING]
+> **Experimental.** Features and behavior may change between releases.
+>
+> **Requires LiteLLM.** A Codex sign-in in Pi alone is not enough: this extension only discovers its supported models through a Pi provider named `litellm`. Install/configure the LiteLLM plugin and a matching model catalog as described in [Before you install](#before-you-install).
+
 Pi Orchestrator lets you use one model to plan and review a coding task and another to carry it out, all in the same [Pi](https://pi.dev/) conversation. Choose a model pair once. You don't need to switch models or copy the plan between chats.
 
 For example, with **Astra / Luna**, you might ask:
