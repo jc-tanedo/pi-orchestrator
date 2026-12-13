@@ -6,13 +6,13 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 
-function session(t, script = [], mode = 'auto') {
+function session(t, script = [], mode = 'auto', maxAttempts) {
   const home = mkdtempSync(join(tmpdir(), 'orchestrator-test-'))
   const modeFile = join(home, 'execution-mode.json')
   writeFileSync(modeFile, JSON.stringify({ mode }))
   const child = spawn('pi', ['--mode', 'rpc', '--no-session', '-ne', '-e', resolve('index.js'), '-e', resolve('test/models.js')], {
     cwd: home, timeout: 20000, stdio: ['pipe', 'pipe', 'inherit'],
-    env: { SCRIPT: JSON.stringify(script), PATH: process.env.PATH, HOME: home, PI_CODING_AGENT_DIR: join(home, 'agent'), PI_ORCHESTRATOR_MODE_FILE: modeFile, PI_SKIP_VERSION_CHECK: '1' },
+    env: { SCRIPT: JSON.stringify(script), PATH: process.env.PATH, HOME: home, PI_CODING_AGENT_DIR: join(home, 'agent'), PI_ORCHESTRATOR_MODE_FILE: modeFile, PI_SKIP_VERSION_CHECK: '1', ...(maxAttempts === undefined ? {} : { PI_ORCHESTRATOR_MAX_ATTEMPTS: String(maxAttempts) }) },
   })
   t.after(() => child.stdin.end())
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
@@ -42,6 +42,7 @@ test('Paseo can list and select all four orchestrators via Pi RPC', async t => {
   const { commands } = await rpc('get_commands')
   assert(commands.some(command => command.name === 'orchestrator-refresh'))
   assert(commands.some(command => command.name === 'orchestrator-mode'))
+  assert(commands.some(command => command.name === 'orchestrator-limit'))
   const { models } = await rpc('get_available_models')
   const orchestrators = models.filter(m => m.provider === provider)
   const ids = orchestrators.map(m => m.id).sort()
@@ -280,10 +281,49 @@ test('planner can only dispatch read-only parallel tasks', async t => {
   assert.match(result.content.map(c => c.text).join(' '), /planner may dispatch read-only/)
 })
 
-test('after three executor attempts the planner must finish or ask for help', async t => {
-  const { routes, messages } = await run(t, 'sol-luna', Array(7).fill(handoff))
+test('execution attempts are unlimited by default', async t => {
+  const rpc = session(t, Array(8).fill(handoff))
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'sol-luna' })
+  const messages = await rpc('prompt', { message: 'Keep handing off' })
+  const routes = messages.filter(m => m.role === 'assistant').map(m => m.model.split('-').at(-1))
+  assert.deepEqual(routes, ['sol', 'luna', 'sol', 'luna', 'sol', 'luna', 'sol', 'luna', 'sol'])
+  assert.equal(messages.filter(m => m.role === 'toolResult' && m.isError).length, 0)
+})
+
+test('the environment variable configures the maximum execution attempts', async t => {
+  const rpc = session(t, Array(7).fill(handoff), 'auto', 3)
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'sol-luna' })
+  const messages = await rpc('prompt', { message: 'Stop at three attempts' })
+  const routes = messages.filter(m => m.role === 'assistant').map(m => m.model.split('-').at(-1))
   assert.deepEqual(routes, ['sol', 'luna', 'sol', 'luna', 'sol', 'luna', 'sol', 'sol'])
-  assert.equal(messages.filter(m => m.role === 'toolResult').at(-1).isError, true)
+  const blocked = messages.filter(m => m.role === 'toolResult').at(-1)
+  assert.equal(blocked.isError, true)
+  assert.match(blocked.content.map(c => c.text).join(' '), /Execution limit reached/)
+})
+
+test('the limit command configures a cap, ignores invalid input, and resets attempts for new requests', async t => {
+  const rpc = session(t, [handoff, handoff, handoff, null, handoff])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'sol-luna' })
+  assert.deepEqual(await rpc('prompt', { message: '/orchestrator-limit 1' }), { handled: true })
+  for (const invalid of ['0', '-2', '1.5', 'invalid']) {
+    assert.deepEqual(await rpc('prompt', { message: '/orchestrator-limit ' + invalid }), { handled: true })
+  }
+  const first = await rpc('prompt', { message: 'Reach the configured limit' })
+  const firstResults = first.filter(m => m.role === 'toolResult')
+  assert.deepEqual(firstResults.map(m => m.isError), [false, false, true])
+  assert.match(firstResults.at(-1).content.map(c => c.text).join(' '), /Execution limit reached/)
+  const second = await rpc('prompt', { message: 'Start a new request' })
+  assert.deepEqual(second.filter(m => m.role === 'toolResult').map(m => m.isError), [false])
+})
+
+test('the limit command can remove the current cap', async t => {
+  const rpc = session(t, Array(8).fill(handoff))
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'sol-luna' })
+  assert.deepEqual(await rpc('prompt', { message: '/orchestrator-limit 1' }), { handled: true })
+  assert.deepEqual(await rpc('prompt', { message: '/orchestrator-limit unlimited' }), { handled: true })
+  const messages = await rpc('prompt', { message: 'Continue without a cap' })
+  assert.equal(messages.filter(m => m.role === 'toolResult' && m.isError).length, 0)
+  assert.equal(messages.filter(m => m.role === 'toolResult').length, 8)
 })
 
 test('switching back to a normal model restores its tools and hides handoff', async t => {

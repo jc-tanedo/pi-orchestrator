@@ -7,7 +7,6 @@ import { Type } from 'typebox'
 import { runParallelTasks, maxWorkers } from './parallel.js'
 import { acceptSuggestion, canAcceptSuggestion, editorFactoryNeedsWrapping, extractFollowupSource, insertGhostText, isSuccessfulFinalTurn, isSuggestionGenerationCurrent, normalizeSuggestion, proxyEditorComponent, suggestionModels } from './followup.js'
 
-const maxAttempts = 3
 const initial = { executing: false, attempts: 0, failures: 0, mode: 'auto' }
 const modes = ['auto', 'sequential', 'parallel']
 const handoff = 'orchestrator_handoff'
@@ -48,8 +47,26 @@ function versionedFamily(snapshot, family) {
   return family + ' ' + model.id.match(modelPattern(family))[1]
 }
 
+function parseAttemptLimit(value) {
+  const normalized = value.trim().toLowerCase()
+  if (normalized === 'unlimited') return Infinity
+  if (!/^[1-9]\d*$/.test(normalized)) return undefined
+  const limit = Number(normalized)
+  return Number.isSafeInteger(limit) ? limit : undefined
+}
+
 export default function orchestrator(pi) {
   // Pi persists the routing state on each branch. Hooks use the current dispatch.
+  let maxAttempts = Infinity
+  const configuredAttemptLimit = process.env.PI_ORCHESTRATOR_MAX_ATTEMPTS?.trim()
+  if (configuredAttemptLimit) {
+    const configuredLimit = parseAttemptLimit(configuredAttemptLimit)
+    if (configuredLimit === undefined) {
+      console.warn('Ignoring invalid PI_ORCHESTRATOR_MAX_ATTEMPTS; expected a positive integer or "unlimited".')
+    } else {
+      maxAttempts = configuredLimit
+    }
+  }
   let current = initial
   let modelSnapshot = new Map()
   let selectedPair = pairs[0]
@@ -538,6 +555,24 @@ orchestration.` }
         return
       }
       ctx.ui.notify(`Follow-up suggestions are ${followupSettings.enabled ? 'on' : 'off'}; model: ${followupSettings.model || 'not selected'}. Use /orchestrator-followup on|off|toggle|model.`, 'info')
+    },
+  })
+
+  pi.registerCommand('orchestrator-limit', {
+    description: 'Set the maximum planner-to-executor attempts per user request',
+    async handler(args, ctx) {
+      const input = args.trim()
+      if (!input) {
+        ctx.ui.notify('Maximum planner-to-executor attempts: ' + (maxAttempts === Infinity ? 'unlimited' : maxAttempts) + '. Use /orchestrator-limit <positive integer|unlimited>.', 'info')
+        return
+      }
+      const limit = parseAttemptLimit(input)
+      if (limit === undefined) {
+        ctx.ui.notify('Choose a positive whole number or unlimited; the current limit is unchanged.', 'error')
+        return
+      }
+      maxAttempts = limit
+      ctx.ui.notify('Maximum planner-to-executor attempts: ' + (maxAttempts === Infinity ? 'unlimited' : maxAttempts), 'info')
     },
   })
 
