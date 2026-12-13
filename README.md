@@ -1,9 +1,10 @@
 # Pi Orchestrator
 
-Select one virtual model in Pi or Paseo. Pi keeps that selection while routing individual requests to LiteLLM models. All three pairs expose the shared `low`, `medium`, `high`, `xhigh`, and `max` effort levels. Pi defaults new sessions to Medium; the selected level is used by the planner, executor, and reviewer.
+Select one virtual model in Pi or Paseo. Pi keeps that selection while routing individual requests to LiteLLM models. The three mixed pairs expose the shared `low`, `medium`, `high`, `xhigh`, and `max` effort levels. `astra-astra` fixes the planner and reviewer at Extra High (`xhigh`) and the executor, including parallel workers, at Medium. Pi defaults new sessions to Medium.
 
 | Model ID | Planner and reviewer | Executor |
 | --- | --- | --- |
+| `orchestrator/astra-astra` | Astra (`xhigh`) | Astra (`medium`) |
 | `orchestrator/astra-luna` | Astra | Luna |
 | `orchestrator/sol-luna` | Sol | Luna |
 | `orchestrator/astra-sol` | Astra | Sol |

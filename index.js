@@ -13,7 +13,9 @@ const handoff = 'orchestrator_handoff'
 const parallelTool = 'orchestrator_parallel'
 const selected = ctx => ctx.model?.provider === 'orchestrator'
 
-const pairs = [['Astra', 'Luna'], ['Sol', 'Luna'], ['Astra', 'Sol']]
+const pairs = [['Astra', 'Luna'], ['Sol', 'Luna'], ['Astra', 'Sol'], ['Astra', 'Astra']]
+const fixedEfforts = new Map([['astra-astra', { planner: 'xhigh', executor: 'medium' }]])
+const pairId = ([planner, executor]) => (planner + '-' + executor).toLowerCase()
 
 const modelPattern = family => new RegExp('^chatgpt/gpt-(\\d+(?:\\.\\d+)*)-' + family.toLowerCase() + '$')
 const repeatedCallResult = result => result.isError && result.content?.some(item => item.type === 'text' && item.text.includes('Repeated failed tool call'))
@@ -168,7 +170,7 @@ export default function orchestrator(pi) {
           const agent = new Agent({
             initialState: {
               model: executor,
-              thinkingLevel: ctx.thinkingLevel,
+              thinkingLevel: fixedEfforts.get(pairId(selectedPair))?.executor ?? ctx.thinkingLevel,
               systemPrompt: 'You are an independent worker in a fresh context. Complete only the assigned task. Do not delegate, orchestrate, or refer to internal roles. Use only the provided tools and respect the assigned scope.',
               tools,
               messages: [],
@@ -316,14 +318,17 @@ orchestration.` }
 
   const registerModels = snapshot => {
     modelSnapshot = snapshot
-    for (const [planner, executor] of pairs) {
-      const plannerLabel = versionedFamily(snapshot, planner)
-      const executorLabel = versionedFamily(snapshot, executor)
+    for (const pair of pairs) {
+      const [planner, executor] = pair
+      const id = pairId(pair)
+      const efforts = fixedEfforts.get(id)
+      const plannerLabel = versionedFamily(snapshot, planner) + (efforts ? ' Extra High' : '')
+      const executorLabel = versionedFamily(snapshot, executor) + (efforts ? ' Medium' : '')
       pi.registerVirtualModel({
         provider: 'orchestrator',
-        id: (planner + '-' + executor).toLowerCase(),
+        id,
         name: 'Orchestrator (' + plannerLabel + ' → ' + executorLabel + ')',
-        thinkingLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
+        thinkingLevels: efforts ? ['medium'] : ['low', 'medium', 'high', 'xhigh', 'max'],
         route(request, ctx) {
           let state = request.reason === 'user' ? { ...initial, mode: current.mode } : request.state ?? initial
           selectedPair = [planner, executor]
@@ -356,7 +361,8 @@ orchestration.` }
           const family = state.executing ? executor : planner
           const model = modelSnapshot.get(family)
           if (!model) throw new Error('No stable LiteLLM model found for family ' + family)
-          return { model, thinkingLevel: request.thinkingLevel, state }
+          const thinkingLevel = efforts ? (state.executing ? efforts.executor : efforts.planner) : request.thinkingLevel
+          return { model, thinkingLevel, state }
         },
       })
     }

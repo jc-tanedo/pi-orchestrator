@@ -36,7 +36,7 @@ function session(t, script = [], mode = 'auto') {
   }
 }
 
-test('Paseo can list and select all three orchestrators via Pi RPC', async t => {
+test('Paseo can list and select all four orchestrators via Pi RPC', async t => {
   const rpc = session(t)
   const provider = 'orchestrator'
   const { commands } = await rpc('get_commands')
@@ -45,16 +45,17 @@ test('Paseo can list and select all three orchestrators via Pi RPC', async t => 
   const { models } = await rpc('get_available_models')
   const orchestrators = models.filter(m => m.provider === provider)
   const ids = orchestrators.map(m => m.id).sort()
-  assert.deepEqual(ids, ['astra-luna', 'astra-sol', 'sol-luna'])
+  assert.deepEqual(ids, ['astra-astra', 'astra-luna', 'astra-sol', 'sol-luna'])
   assert.equal(orchestrators.find(model => model.id === 'astra-luna').name, 'Orchestrator (Astra 6.10 → Luna 6)')
+  assert.equal(orchestrators.find(model => model.id === 'astra-astra').name, 'Orchestrator (Astra 6.10 Extra High → Astra 6.10 Medium)')
   for (const modelId of ids) {
     await rpc('set_model', { provider, modelId })
     const { model } = await rpc('get_state')
     assert.equal(model.provider, provider)
     assert.equal(model.id, modelId)
-    await rpc('set_thinking_level', { level: 'high' })
+    await rpc('set_thinking_level', { level: modelId === 'astra-astra' ? 'medium' : 'high' })
     const { levels } = await rpc('get_available_thinking_levels')
-    assert.deepEqual(levels, ['low', 'medium', 'high', 'xhigh', 'max'])
+    assert.deepEqual(levels, modelId === 'astra-astra' ? ['medium'] : ['low', 'medium', 'high', 'xhigh', 'max'])
   }
   assert.deepEqual(await rpc('prompt', { message: '/orchestrator-refresh' }), { handled: true })
 })
@@ -96,6 +97,34 @@ test('each pair routes planner, executor and reviewer to the newest stable famil
     const { modelIds: routed } = await run(t, pair, [handoff])
     assert.deepEqual(routed, modelIds)
   }
+})
+
+test('Astra Extra High / Astra Medium uses fixed role-specific effort for plan, execution, and review', async t => {
+  const rpc = session(t, [handoff, handoff])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
+  await rpc('set_thinking_level', { level: 'medium' })
+  const messages = await rpc('prompt', { message: 'Test task' })
+  const replies = messages.filter(message => message.role === 'assistant')
+  assert.deepEqual(replies.map(message => JSON.parse(message.content[0].text).model), [
+    'chatgpt/gpt-6.10-astra', 'chatgpt/gpt-6.10-astra', 'chatgpt/gpt-6.10-astra',
+  ])
+  assert.deepEqual(replies.map(message => JSON.parse(message.content[0].text).effort), ['xhigh', 'medium', 'xhigh'])
+})
+
+test('Astra/Astra parallel workers use the Medium execution effort', async t => {
+  const dispatch = { name: 'orchestrator_parallel', args: { tasks: [
+    { name: 'one', task: 'Inspect one', readOnly: true },
+    { name: 'two', task: 'Inspect two', readOnly: true },
+  ] } }
+  const rpc = session(t, [dispatch])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
+  await rpc('set_thinking_level', { level: 'medium' })
+  const messages = await rpc('prompt', { message: 'Review this task' })
+  const result = messages.find(message => message.role === 'toolResult' && message.toolName === 'orchestrator_parallel')
+  assert.equal(result.isError, false)
+  const output = result.content.map(item => item.text).join('\n')
+  assert.equal((output.match(/"effort":"medium"/g) || []).length, 2)
+  assert(!output.includes('"effort":"xhigh"'))
 })
 
 test('planner and reviewer speak to the user without exposing internal handoffs', async t => {

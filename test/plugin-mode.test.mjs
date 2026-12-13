@@ -5,6 +5,7 @@ import { modeFilePayload, modeFilePath } from '../paseo-plugin/server/mode-bridg
 
 test('shows mode control only for Pi orchestrator models', () => {
   assert.equal(isOrchestratorSelection('pi', 'orchestrator/astra-luna'), true)
+  assert.equal(isOrchestratorSelection('pi', 'orchestrator/astra-astra'), true)
   assert.equal(isOrchestratorSelection('pi', 'orchestrator/sol-luna'), true)
   assert.equal(isOrchestratorSelection('pi', 'litellm/chatgpt/gpt-6-luna'), false)
   assert.equal(isOrchestratorSelection('codex', 'orchestrator/astra-luna'), false)
