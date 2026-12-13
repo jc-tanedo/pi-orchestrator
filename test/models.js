@@ -3,6 +3,7 @@ import { createAssistantMessageEventStream, getCurrentTools } from '@earendil-wo
 export default function fakeModels(pi) {
   const script = JSON.parse(process.env.SCRIPT)
   let step = 0
+  const sessionLabels = new Map()
   const modelIds = [
     'gpt-6.3-astra', 'gpt-6.9-astra', 'gpt-6.10-astra', 'gpt-7.0-astra-preview',
     'gpt-6.2-sol', 'gpt-6.10-sol', 'gpt-7.0-sol-experimental',
@@ -21,7 +22,18 @@ export default function fakeModels(pi) {
     streamSimple(model, context, options) {
       const stream = createAssistantMessageEventStream()
       const action = script[step++]
+      const sessionLabel = options.sessionId
+        ? sessionLabels.get(options.sessionId) ?? `session-${sessionLabels.size + 1}`
+        : null
+      if (options.sessionId && !sessionLabels.has(options.sessionId)) sessionLabels.set(options.sessionId, sessionLabel)
+      const previousAssistant = [...context.messages].reverse().find(message => message.role === 'assistant')
+      let previousSessionLabel = null
+      try {
+        previousSessionLabel = JSON.parse(previousAssistant.content.find(item => item.type === 'text')?.text ?? 'null').sessionLabel ?? null
+      } catch {}
       const text = JSON.stringify({
+        sessionLabel,
+        previousSessionLabel,
         effort: options.reasoning,
         model: model.id,
         user: context.messages.filter(message => message.role === 'user').flatMap(message => typeof message.content === 'string' ? [message.content] : message.content.filter(item => item.type === 'text').map(item => item.text)),

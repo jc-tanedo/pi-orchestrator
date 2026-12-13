@@ -1,4 +1,5 @@
 import { Agent } from '@earendil-works/pi-agent-core'
+import { randomUUID } from 'node:crypto'
 import { CustomEditor } from '@earendil-works/pi-coding-agent'
 import { CURSOR_MARKER, matchesKey, renderFakeCursor, truncateToWidth, visibleWidth } from '@earendil-works/pi-tui'
 import { readFile, writeFile } from 'node:fs/promises'
@@ -168,6 +169,7 @@ export default function orchestrator(pi) {
             },
           }))
           const agent = new Agent({
+            sessionId: randomUUID(),
             initialState: {
               model: executor,
               thinkingLevel: fixedEfforts.get(pairId(selectedPair))?.executor ?? ctx.thinkingLevel,

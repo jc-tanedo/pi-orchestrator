@@ -111,6 +111,30 @@ test('Astra Extra High / Astra Medium uses fixed role-specific effort for plan, 
   assert.deepEqual(replies.map(message => JSON.parse(message.content[0].text).effort), ['xhigh', 'medium', 'xhigh'])
 })
 
+test('parallel workers use distinct stable cache session ids across their tool rounds', async t => {
+  const dispatch = { name: 'orchestrator_parallel', args: { tasks: [
+    { name: 'one', task: 'Inspect one', readOnly: true },
+    { name: 'two', task: 'Inspect two', readOnly: true },
+  ] } }
+  const list = { name: 'ls', args: { path: '.' } }
+  const rpc = session(t, [dispatch, list, list, null, null, null])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
+  await rpc('set_thinking_level', { level: 'medium' })
+  const messages = await rpc('prompt', { message: 'Review this task' })
+  const result = messages.find(message => message.role === 'toolResult' && message.toolName === 'orchestrator_parallel')
+  assert.equal(result.isError, false)
+
+  const workerReplies = result.content.flatMap(item => item.text.split('\n')).filter(line => line.startsWith('{')).map(JSON.parse)
+  const parentReplies = messages.filter(message => message.role === 'assistant').map(message => JSON.parse(message.content[0].text))
+  assert.equal(workerReplies.length, 2)
+  assert.deepEqual(workerReplies.map(reply => reply.user), [['Inspect one'], ['Inspect two']])
+  assert(workerReplies.every(reply => typeof reply.sessionLabel === 'string'))
+  assert(workerReplies.every(reply => reply.previousSessionLabel === reply.sessionLabel))
+  const workerIds = new Set(workerReplies.map(reply => reply.sessionLabel))
+  assert.equal(workerIds.size, 2)
+  assert(!parentReplies.some(reply => workerIds.has(reply.sessionLabel)))
+})
+
 test('Astra/Astra parallel workers use the Medium execution effort', async t => {
   const dispatch = { name: 'orchestrator_parallel', args: { tasks: [
     { name: 'one', task: 'Inspect one', readOnly: true },
