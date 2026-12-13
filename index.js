@@ -171,7 +171,7 @@ export default function orchestrator(pi) {
             initialState: {
               model: executor,
               thinkingLevel: fixedEfforts.get(pairId(selectedPair))?.executor ?? ctx.thinkingLevel,
-              systemPrompt: 'You are an independent worker in a fresh context. Complete only the assigned task. Do not delegate, orchestrate, or refer to internal roles. Use only the provided tools and respect the assigned scope.',
+              systemPrompt: 'You are an independent worker in a fresh context. Follow the assigned scope and instructions; do not redesign or broaden the task. Use only the provided tools. At the first unexpected issue, stop immediately and report the blocked step, evidence, changes made, and decision needed to the caller. Do not retry, make fixes, work around it, or roll back changes on your own. Treat only outcomes explicitly anticipated in the assignment as expected. Do not delegate, orchestrate, or refer to internal roles.',
               tools,
               messages: [],
             },
@@ -208,10 +208,12 @@ export default function orchestrator(pi) {
     name: handoff,
     label: 'Orchestrator handoff',
     defaultActive: false,
-    description: 'Pass a concrete plan to the executor or report a blocker to the planner. Call alone.',
+    description: 'Pass an implementation-ready plan to the executor or report a blocker and request a decision from the planner. Call alone.',
     parameters: Type.Object({ report: Type.String({ minLength: 1 }) }),
     async execute(_id, { report }) {
-      const role = current.executing ? 'Planner: reassess the blocker.' : 'Executor: implement and verify this plan.'
+      const role = current.executing
+        ? 'Planner: assess the blocker and provide a revised plan or ask the user for the missing decision.'
+        : 'Executor: follow the plan in order. For an unexpected issue, stop and report the evidence and decision needed.'
       return { content: [{ type: 'text', text: role + '\n' + report }], details: {} }
     },
   })
@@ -238,12 +240,26 @@ Start each user request as the read-only planner. Answer questions directly.
 Execution mode is ${mode}. Auto may use parallel workers for independent tasks;
 Sequential must not use them; Parallel should use them when tasks are independent. The planner
 may dispatch read-only reviews in parallel. A maximum of ${maxWorkers} fresh workers is enforced.
-For changes, inspect with read, grep, find or ls. Call orchestrator_handoff alone
-with the plan, verification steps and conditions for returning to the planner.
-As executor, carry out the plan using permitted tools. Report unexpected decisions
-or blockers via orchestrator_handoff. When done, summarize results for review.
-As reviewing planner, check the evidence, delegate corrections if necessary,
-or give the user a final answer with results and outstanding limitations.
+For a change, inspect first with read, grep, find or ls. Resolve important ambiguity or missing
+authorization with the user before delegating. Choose the implementation approach yourself,
+including which existing patterns to reuse and what behavior to preserve. Call orchestrator_handoff alone with one
+implementation-ready plan: goal and acceptance criteria; exact files or symbols in scope and
+explicit non-goals; ordered changes and strategy; constraints; checks with expected outcomes;
+and anticipated contingencies and stop conditions. Group related work. For test-first work,
+state any expected initial failure and the planned next step. Do not send an underspecified plan.
+As executor, treat the latest plan as authority. Follow it in order and within its stated scope;
+do not redesign the solution, broaden scope, or choose alternatives on your own. Handle routine
+mechanics and outcomes explicitly anticipated by the plan. Pass the relevant plan constraints and stop conditions to each worker.
+At the first unexpected error, conflict, unplanned decision,
+missing prerequisite, scope change, failed check, or worker blocker, stop before further writes,
+retries, workarounds, or rollback. Do not attempt an unplanned fix, even if it seems obvious.
+Call orchestrator_handoff alone with the blocked step, exact evidence, changes already made,
+and decision needed; wait for a revised plan. Expected outcomes explicitly covered by the plan,
+such as a test-first failure, are not blockers. When all checks pass, stop and report changed files
+and verification results.
+As reviewing planner, compare the executor's evidence against the acceptance criteria. For a blocker,
+provide a specific revised plan or ask the user for the missing decision. For completed work, delegate
+corrections only with a new concrete plan; otherwise report results and outstanding limitations.
 Speak as one assistant. Describe progress, results, and blockers directly. Do not
 announce handoffs, internal roles, or receiving reports unless the user asks about
 orchestration.` }
@@ -259,7 +275,9 @@ orchestration.` }
     }
     callFingerprints.set(event.toolCallId, fingerprint)
     if (failedCalls.has(fingerprint)) {
-      return block('Repeated failed tool call. Stop retrying it and replan with a different approach.')
+      return block(current.executing
+        ? 'Repeated failed tool call. Stop immediately and call orchestrator_handoff alone with the failure evidence and decision needed; do not try another approach without a revised plan.'
+        : 'Repeated failed tool call. Stop repeating it; do not claim success. Explain the inspection blocker to the user or choose a materially different read-only check.')
     }
     if (current.executing) return
     if (event.toolName === handoff && current.attempts >= maxAttempts) {

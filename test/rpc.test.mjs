@@ -133,6 +133,13 @@ test('planner and reviewer speak to the user without exposing internal handoffs'
     const output = JSON.parse(reply.content[0].text)
     assert.match(output.system, /Speak as one assistant/)
     assert.match(output.system, /announce handoffs, internal roles/)
+    const prompt = output.system.replace(/\s+/g, ' ')
+    assert.match(prompt, /exact files or symbols in scope and explicit non-goals/)
+    assert.match(prompt, /ordered changes and strategy; constraints; checks with expected outcomes/)
+    assert.match(prompt, /Follow it in order and within its stated scope; do not redesign/)
+    assert.match(prompt, /Pass the relevant plan constraints and stop conditions to each worker/)
+    assert.match(prompt, /At the first unexpected error.*stop before further writes, retries, workarounds, or rollback/)
+    assert.match(prompt, /Call orchestrator_handoff alone with the blocked step.*wait for a revised plan/)
   }
 })
 
@@ -233,6 +240,8 @@ test('parallel review workers use independent read-only contexts with the pinned
     const payload = JSON.parse(worker.slice(splitAt + 1))
     assert.equal(payload.model, 'chatgpt/gpt-6-luna')
     assert.equal(payload.effort, 'xhigh')
+    assert.match(payload.system, /stop immediately and report the blocked step, evidence, changes made, and decision needed/)
+    assert.match(payload.system, /Do not retry, make fixes, work around it, or roll back/)
     assert.deepEqual(payload.user, [index === 0 ? 'Review coding standards' : 'Review specification'])
     assert(payload.tools.includes('read'))
     assert(payload.tools.every(name => ['read', 'grep', 'find', 'ls'].includes(name)))
