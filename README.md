@@ -1,13 +1,19 @@
 # Pi Orchestrator
 
-Select one virtual model in Pi or Paseo. Pi keeps that selection while routing individual requests to LiteLLM models. The three mixed pairs expose the shared `low`, `medium`, `high`, `xhigh`, and `max` effort levels. `astra-astra` fixes the planner and reviewer at Extra High (`xhigh`) and the executor, including parallel workers, at Medium. Pi defaults new sessions to Medium.
+Select one virtual model in Pi or Paseo. Pi keeps that selection while routing individual requests to LiteLLM models. The three mixed pairs expose the shared `low`, `medium`, `high`, `xhigh`, and `max` effort levels. For `astra-astra`, the effort selector sets the executor and parallel worker effort and pairs it with a higher planner and reviewer effort. Pi defaults new sessions to Medium.
 
 | Model ID | Planner and reviewer | Executor |
 | --- | --- | --- |
-| `orchestrator/astra-astra` | Astra (`xhigh`) | Astra (`medium`) |
+| `orchestrator/astra-astra` | Astra | Astra |
 | `orchestrator/astra-luna` | Astra | Luna |
 | `orchestrator/sol-luna` | Sol | Luna |
 | `orchestrator/astra-sol` | Astra | Sol |
+
+| Astra/Astra selector | Planner and reviewer | Executor and parallel workers |
+| --- | --- | --- |
+| Low | `high` | `low` |
+| Medium (default) | `xhigh` | `medium` |
+| High | `max` | `high` |
 
 Execution mode is independent of the selected virtual model. In Paseo, the composer controls in `paseo-plugin/` switch Auto, Sequential, or Parallel without changing the planner/executor pair or model ID. The same controls can opt in to an automatically generated follow-up suggestion, choose a direct Pi model for generation, and insert the suggestion into an empty composer draft for editing. Native Pi supports inline ghost-text follow-ups with Tab or Right Arrow acceptance; configure it with `/orchestrator-followup on|off|toggle|model`.
 

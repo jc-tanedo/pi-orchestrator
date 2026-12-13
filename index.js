@@ -14,7 +14,12 @@ const parallelTool = 'orchestrator_parallel'
 const selected = ctx => ctx.model?.provider === 'orchestrator'
 
 const pairs = [['Astra', 'Luna'], ['Sol', 'Luna'], ['Astra', 'Sol'], ['Astra', 'Astra']]
-const fixedEfforts = new Map([['astra-astra', { planner: 'xhigh', executor: 'medium' }]])
+const astraPresets = new Map([
+  ['low', { planner: 'high', executor: 'low' }],
+  ['medium', { planner: 'xhigh', executor: 'medium' }],
+  ['high', { planner: 'max', executor: 'high' }],
+])
+const roleEfforts = (id, level) => id === 'astra-astra' ? astraPresets.get(level) ?? astraPresets.get('medium') : undefined
 const pairId = ([planner, executor]) => (planner + '-' + executor).toLowerCase()
 
 const modelPattern = family => new RegExp('^chatgpt/gpt-(\\d+(?:\\.\\d+)*)-' + family.toLowerCase() + '$')
@@ -189,7 +194,7 @@ export default function orchestrator(pi) {
             sessionId: randomUUID(),
             initialState: {
               model: executor,
-              thinkingLevel: fixedEfforts.get(pairId(selectedPair))?.executor ?? ctx.thinkingLevel,
+              thinkingLevel: roleEfforts(pairId(selectedPair), ctx.thinkingLevel)?.executor ?? ctx.thinkingLevel,
               systemPrompt: 'You are an independent worker in a fresh context. Follow the assigned scope and instructions; do not redesign or broaden the task. Use only the provided tools. At the first unexpected issue, stop immediately and report the blocked step, evidence, changes made, and decision needed to the caller. Do not retry, make fixes, work around it, or roll back changes on your own. Treat only outcomes explicitly anticipated in the assignment as expected. Do not delegate, orchestrate, or refer to internal roles.',
               tools,
               messages: [],
@@ -358,14 +363,13 @@ orchestration.` }
     for (const pair of pairs) {
       const [planner, executor] = pair
       const id = pairId(pair)
-      const efforts = fixedEfforts.get(id)
-      const plannerLabel = versionedFamily(snapshot, planner) + (efforts ? ' Extra High' : '')
-      const executorLabel = versionedFamily(snapshot, executor) + (efforts ? ' Medium' : '')
+      const plannerLabel = versionedFamily(snapshot, planner)
+      const executorLabel = versionedFamily(snapshot, executor)
       pi.registerVirtualModel({
         provider: 'orchestrator',
         id,
         name: 'Orchestrator (' + plannerLabel + ' → ' + executorLabel + ')',
-        thinkingLevels: efforts ? ['medium'] : ['low', 'medium', 'high', 'xhigh', 'max'],
+        thinkingLevels: id === 'astra-astra' ? [...astraPresets.keys()] : ['low', 'medium', 'high', 'xhigh', 'max'],
         route(request, ctx) {
           let state = request.reason === 'user' ? { ...initial, mode: current.mode } : request.state ?? initial
           selectedPair = [planner, executor]
@@ -398,6 +402,7 @@ orchestration.` }
           const family = state.executing ? executor : planner
           const model = modelSnapshot.get(family)
           if (!model) throw new Error('No stable LiteLLM model found for family ' + family)
+          const efforts = roleEfforts(id, request.thinkingLevel)
           const thinkingLevel = efforts ? (state.executing ? efforts.executor : efforts.planner) : request.thinkingLevel
           return { model, thinkingLevel, state }
         },
