@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "type": "module",
   "files": ["paseo-plugin.json", "OVERVIEW.md", "index.client.tsx", "index.server.ts", "client/", "server/", "shared/"],
-  "scripts": { "typecheck": "tsc --noEmit" },
+  "scripts": { "typecheck": "tsc --noEmit", "test": "node --test test/*.test.mjs" },
   "devDependencies": {
     "@getpaseo/plugin": "0.19.1",
     "@types/node": "^20.9.0",

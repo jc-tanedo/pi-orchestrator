@@ -2,6 +2,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { modeFilePath, modeFilePayload } from "./server/mode-bridge.js";
+import { handleSuggestionTurn, suggestionKeys } from "./server/suggestions.js";
 
 async function syncMode(agentId: string, metadata: Readonly<Record<string, unknown>>) {
   const path = modeFilePath(agentId);
@@ -19,8 +20,20 @@ export default function contribute(server: PluginServerContext) {
     };
   });
 
-  server.addHook("agent.turn.before", async ({ agent }) => {
-    if (agent.provider === "pi") await syncMode(agent.id, agent.metadata);
+  server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
+    if (agent.provider !== "pi") return;
+    await syncMode(agent.id, agent.metadata);
+    if (!agent.background && agent.metadata[suggestionKeys.enabled] === true) {
+      await paseo.agents.ref(agent.id).setMetadata({ [suggestionKeys.suggestion]: null });
+    }
+  });
+
+  server.addHook("agent.turn.after", async (event, { paseo, signal }) => {
+    try {
+      await handleSuggestionTurn(event, paseo, { signal });
+    } catch {
+      console.error("Follow-up suggestion failed.");
+    }
   });
 
   return () => {};

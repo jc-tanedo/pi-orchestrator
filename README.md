@@ -8,7 +8,7 @@ Select one virtual model in Pi or Paseo. Pi keeps that selection while routing i
 | `orchestrator/sol-luna` | Sol | Luna |
 | `orchestrator/astra-sol` | Astra | Sol |
 
-Execution mode is independent of the selected virtual model. In Paseo, the composer control in `paseo-plugin/` switches Auto, Sequential, or Parallel without changing the planner/executor pair or model ID.
+Execution mode is independent of the selected virtual model. In Paseo, the composer controls in `paseo-plugin/` switch Auto, Sequential, or Parallel without changing the planner/executor pair or model ID. The same controls can opt in to an automatically generated follow-up suggestion, choose a direct Pi model for generation, and insert the suggestion into an empty composer draft for editing. Native Pi supports inline ghost-text follow-ups with Tab or Right Arrow acceptance; configure it with `/orchestrator-followup on|off|toggle|model`.
 
 ## Setup
 
@@ -34,6 +34,8 @@ To add the Execution select control in Paseo, install the local plugin from `pas
 
 `orchestrator_parallel` runs independent tasks in fresh Pi sessions using the pinned executor model. The planner may dispatch read-only tasks; the executor may use coding tools. Each session has an isolated transcript and no extensions, and cancellation propagates to workers. The hard maximum is five concurrent tasks. Each worker makes its own model requests, increasing latency and quota use; tests use a fake runner for concurrency/cancellation and make no inference requests.
 
+Native follow-up ghost text is off by default and persists per session branch. Choose a direct model with `/orchestrator-followup model`; enable or disable it with `/orchestrator-followup on` and `/orchestrator-followup off`. After a completed Orchestrator response in interactive Pi, the selected provider receives bounded latest-user and visible assistant text, excluding structured reasoning and tool calls. Pi may expand skill commands or prompt templates into the latest user message, so this bounded text can include their expanded content rather than only what was typed. The one-line suggestion appears dimly after the cursor only while the draft is empty. Tab or Right Arrow accepts it into the draft for editing; it is never sent automatically and does not overwrite existing text. Generation has an 18-second timeout and is canceled when another turn starts.
+
 The tool guard is a workflow control, not a security sandbox. Review quality and the decision to delegate depend on the models. The plugin does not change the selected virtual model. On narrow layouts the mode control may be in the composer overflow menu.
 
 ## Tests
@@ -42,4 +44,4 @@ The tool guard is a workflow control, not a security sandbox. Review quality and
 npm test
 ```
 
-Tests run isolated Pi RPC sessions against a scripted provider, including nested worker calls, and unit-test the worker concurrency/cancellation contract. They verify model discovery and latest-stable selection, mode selection, independent worker contexts, effort, tool restrictions, repeated-call recovery, and switching back to a normal model. They make no inference requests. The Paseo plugin is typechecked separately and is not installed into the daemon by the test suite.
+Tests run isolated Pi RPC sessions against a scripted provider, including nested worker calls, and unit-test worker concurrency/cancellation plus follow-up extraction, model filtering, acceptance, and rendering. They verify model discovery and latest-stable selection, mode selection, independent worker contexts, effort, tool restrictions, repeated-call recovery, and switching back to a normal model. They make no inference requests. The Paseo plugin is typechecked separately and is not installed into the daemon by the test suite.
