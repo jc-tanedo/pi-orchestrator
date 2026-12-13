@@ -2,6 +2,12 @@ import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTo
 
 export default function fakeModels(pi) {
   const script = JSON.parse(process.env.SCRIPT)
+  pi.registerTool({
+    name: 'ctx_batch_execute', label: 'Context Mode', description: 'Scripted Context Mode',
+    parameters: { type: 'object', properties: {} },
+    promptGuidelines: ['Use ctx_batch_execute for multiple related commands.'],
+    async execute() { return { content: [{ type: 'text', text: 'fixture ran' }] } },
+  })
   let step = 0
   const sessionLabels = new Map()
   const modelIds = [

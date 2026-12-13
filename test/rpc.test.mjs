@@ -208,6 +208,56 @@ test('completion hands evidence to review while a blocker returns to planning', 
 const routine = { name: 'orchestrator_handoff', args: { report: 'Display the exact value and verify it', fastPath: true } }
 const check = { name: 'bash', args: { command: 'printf inspected' } }
 
+test('Paseo history stays visible without setting effort for the current request', async t => {
+  const rpc = session(t)
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
+  await rpc('set_thinking_level', { level: 'medium' })
+  const history = '<chat-history-summary>\n' + 'Production review. '.repeat(100) + '\n</chat-history-summary>\n\n'
+  for (const [question, effort] of [['Check git status', 'low'], ['Review production', 'xhigh']]) {
+    const message = history + question
+    const replies = await rpc('prompt', { message })
+    const first = JSON.parse(replies.find(m => m.role === 'assistant').content[0].text)
+    assert.equal(first.user.at(-1), message)
+    assert.equal(first.effort, effort)
+  }
+})
+
+test('Context Mode denial through Codemode preserves a verified routine route', async t => {
+  const nested = { name: 'codemode', args: { code: 'text(await tools.ctx_batch_execute({}))' } }
+  const rpc = session(t, [nested, routine, check])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
+  const messages = await rpc('prompt', { message: 'Inspect the value' })
+  const denied = messages.find(m => m.toolName === 'codemode')
+  assert.match(denied.content.map(c => c.text).join(' '), /read-only/)
+  const replies = messages.filter(m => m.role === 'assistant').map(m => JSON.parse(m.content[0].text))
+  assert.equal(replies.length, 4)
+  assert.doesNotMatch(replies[0].system, /Use ctx_batch_execute for multiple/)
+  assert.match(replies[0].system, /Context Mode.*unavailable/)
+  assert.match(replies[2].system, /Use ctx_batch_execute for multiple/)
+  assert.equal(replies.at(-1).effort, 'low')
+})
+
+test('plain executor answers get a corrections-only review, not a second full answer', async t => {
+  const rpc = session(t, [handoff, check, { answer: 'The value is inspected.' }])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const messages = await rpc('prompt', { message: 'Inspect the value' })
+  const reviewer = JSON.parse(messages.at(-1).content[0].text)
+  assert.match(reviewer.system, /You are the reviewer/)
+  assert.match(reviewer.system, /only corrections/i)
+  assert.doesNotMatch(reviewer.system, /Give one concise final answer/)
+  const plan = messages.find(m => m.toolName === 'orchestrator_handoff')
+  assert.match(plan.content[0].text, /orchestrator_handoff.*complete=true/)
+})
+
+test('a real planner failure alongside a Context Mode denial still requires review', async t => {
+  const nested = { name: 'codemode', args: { code: 'try { await tools.read({path:"missing"}) } catch {} await tools.ctx_batch_execute({})' } }
+  const rpc = session(t, [nested, routine, check])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
+  const messages = await rpc('prompt', { message: 'Inspect the value' })
+  assert.deepEqual(messages.find(m => m.toolName === 'codemode').details.calls.map(c => c.status), ['error', 'error'])
+  assert.match(JSON.parse(messages.at(-1).content[0].text).system, /You are the reviewer/)
+})
+
 test('benchmark routine execution and ordinary review', async t => {
   for (const plan of [handoff, routine]) {
     const rpc = session(t, [plan, check])
