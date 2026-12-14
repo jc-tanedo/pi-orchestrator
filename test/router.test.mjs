@@ -29,6 +29,13 @@ test('router constants and protocol prompt describe two-phase orchestration', ()
   assert.match(PROTOCOL_PROMPT, /Re-plan if/)
 })
 
+test('protocol prompt keeps routine checks and TDD runs in execute mode with fail-fast verification', () => {
+  assert.match(PROTOCOL_PROMPT, /do not re-read.*pre-checks/i)
+  assert.match(PROTOCOL_PROMPT, /red-green\/TDD test runs.*Execute mode/i)
+  assert.match(PROTOCOL_PROMPT, /codemode store\/load/i)
+  assert.match(PROTOCOL_PROMPT, /set -o pipefail/i)
+})
+
 test('blockReason enforces unconditional plan-mode edit gate and attempt limits', () => {
   for (const tool of ['edit', 'write', 'apply_patch']) {
     assert.match(blockReason('plan', tool, 0, Infinity), /plan mode/i)

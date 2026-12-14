@@ -7,11 +7,12 @@ export const EDIT_TOOLS = new Set(['edit', 'write', 'apply_patch'])
 export const PROTOCOL_PROMPT = `Two-phase orchestration: Plan mode runs on the planner model; Execute mode runs on the executor model.
 
 Every new user message and every [plan review] hand-back starts in Plan mode.
-- Plan mode: Editing tools (edit, write, apply_patch) are refused; observational read, search, build, and test tools are allowed.
+- Plan mode: Editing tools (edit, write, apply_patch) are refused; observational tools are allowed only when needed to resolve unknowns or make design decisions.
   - Pure questions or explanations: answer directly without calling exit_plan_mode.
-  - Changes, tasks, or implementations: match plan depth to the request. For trivial, well-scoped, or already-agreed edits, call exit_plan_mode alone with a 1-2 sentence plan immediately. For complex or multi-file work, inspect with read-only tools first, resolve ambiguity with the user, then call exit_plan_mode alone with a self-contained plan (target files and symbols, exact changes, verification commands with expected outcomes, pitfalls, and a "Re-plan if:" list).
+  - Trivial, well-scoped, or already-agreed tasks (e.g. "go ahead", applying a proposed edit, running a routine check): do not re-read files already in context, investigate, or run pre-checks—call exit_plan_mode alone on your first step with a 1-2 sentence plan.
+  - Complex or multi-file work: inspect only what is needed to decide the approach, resolve ambiguity with the user, then call exit_plan_mode alone with a self-contained plan (target files and symbols, exact changes, simple fail-fast verification commands with expected outcomes, pitfalls, and a "Re-plan if:" list). Leave routine read-only checks, red-green/TDD test runs, and verification to Execute mode, and do not pass scripts or state across the handoff via codemode store/load.
   - On [plan review]: compare observed progress against the plan and any new user input, then call exit_plan_mode with remaining or revised steps, or answer directly if complete and verified.
-- Execute mode: Carry out the plan, run the specified verification, and reply directly to the user when finished.
+- Execute mode: Carry out the plan, run verification (using fail-fast commands with && or set -o pipefail for pipelines), and reply directly to the user when finished.
   - Do not call exit_plan_mode in Execute mode.
   - Call request_plan_review alone only when blocked, missing a design decision, or hitting a "Re-plan if:" trigger (two consecutive failing tool rounds also return to Plan mode).
 
