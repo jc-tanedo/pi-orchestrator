@@ -286,6 +286,22 @@ test('Context Mode denial through Codemode preserves a verified routine route', 
   assert.equal(replies.at(-1).effort, 'low')
 })
 
+test('switching pairs during execution preserves this request, not the destination review', async t => {
+  const done = { name: handoff.name, args: { complete: true, report: 'Verified', evidence } }
+  const rpc = session(t, [handoff, done, null, handoff, { ...check, switchTo: 'astra-astra' }, done, null, null])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
+  await rpc('prompt', { message: 'First task' })
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const messages = await rpc('prompt', { message: 'Second task' })
+  assert.equal((await rpc('get_state')).model.id, 'astra-astra')
+  const replies = messages.filter(m => m.role === 'assistant').map(m => JSON.parse(m.content[0].text))
+  assert.match(replies[2].system, /You are the executor/)
+  assert.equal(messages.filter(m => m.toolName === handoff.name).at(-1).details.review, true)
+  assert.equal(replies.length, 4)
+  const next = await rpc('prompt', { message: 'New task' })
+  assert.match(JSON.parse(next.find(m => m.role === 'assistant').content[0].text).system, /You are the planner/)
+})
+
 test('plain executor answers get a corrections-only review, not a second full answer', async t => {
   const rpc = session(t, [handoff, check, { answer: 'The value is inspected.' }])
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
@@ -307,6 +323,37 @@ test('a real planner failure alongside a Context Mode denial still requires revi
   assert.match(JSON.parse(messages.at(-1).content[0].text).system, /You are the reviewer/)
   const { last } = await rpc('prompt', { message: '/orchestrator-stats json' })
   assert(last.executionErrors >= 1)
+})
+
+test('routine choices and empty uncertainty allow one verified executor answer on either pair', async t => {
+  for (const modelId of ['astra-luna', 'astra-astra']) {
+    const plan = { name: routine.name, args: { ...routine.args, risk: 'low',
+      decisions: ['Keep foreground markers.'], uncertainty: ' None. ', evidence: { ...evidence, changes: [], verification: [] } } }
+    const rpc = session(t, [plan, check, { answer: 'Verified.' }])
+    await rpc('set_model', { provider: 'orchestrator', modelId })
+    const messages = await rpc('prompt', { message: 'Inspect the value' })
+    assert.deepEqual(messages.filter(m => m.stopReason === 'stop').map(m => m.content[0].text), ['Verified.'])
+    const { last } = await rpc('prompt', { message: '/orchestrator-stats json' })
+    assert.equal(last.calls, 3)
+    assert.equal(last.phases.review, undefined)
+  }
+})
+
+test('stats separate fast path rejection, missing verification, execution errors and direct completion', async t => {
+  const open = { name: routine.name, args: { ...routine.args, openDecisions: ['Private decision'] } }
+  const fail = { name: 'read', args: { path: 'missing.txt' } }
+  const rpc = session(t, [open, check, null, null, routine, null, null, routine, fail, check, null, null, routine, check, null])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  for (const reason of ['openDecision', 'unverified', 'executionError', null]) {
+    await rpc('prompt', { message: 'Inspect the value' })
+    const { last, totals } = await rpc('prompt', { message: '/orchestrator-stats json' })
+    assert.deepEqual(last.fastPathRejections, reason ? { [reason]: 1 } : {})
+    assert.equal(last.fastPathCompleted, reason ? 0 : 1)
+    if (!reason) {
+      assert.deepEqual(totals[last.key].fastPathRejections, { openDecision: 1, unverified: 1, executionError: 1 })
+      assert.equal(totals[last.key].fastPathCompleted, 1)
+    }
+  }
 })
 
 test('pending plan work does not by itself disqualify a checked routine fast path', async t => {
@@ -452,6 +499,7 @@ test('explicit risk, open decisions and multiple changes override shortcut and c
   const read = { name: 'read', args: { path: 'execution-mode.json' } }
   for (const [extra, work] of [
     [{ risk: 'high' }, [read]], [{ decisions: ['Which API?'] }, [read]],
+    [{ openDecisions: ['Choose the API'] }, [read]], [{ uncertainty: 'None except compatibility' }, [read]],
     [{ uncertainty: 'legacy compatibility' }, [read]], [{}, [write('a.js'), write('b.js'), read]],
   ]) {
     const plan = { name: handoff.name, args: { ...routine.args, ...extra } }
@@ -762,8 +810,10 @@ test('policy denials do not escalate effort or turn into execution failures', as
 })
 
 test('planner recognizes a single RTK rewrite and retains command restrictions', async t => {
-  const safe = ['rtk ls -la /tmp', 'rtk git -C /tmp status --short', 'rtk rg -n "foo|bar" -- index.js']
+  const safe = ['rtk ls -la /tmp', 'rtk git -C /tmp status --short', 'rtk rg -n "foo|bar" -- index.js',
+    'rg -in "gemini orchestrator|gemini-orchestrator" README.md docs/', 'rtk rg -niF foo', 'grep -in foo README.md']
   const denied = ['rtk rtk ls', 'rtk proxy ls', 'rtk git status --unknown', 'rtk ls -laZ',
+    'rtk rg -inZ foo', 'rg -ing foo', 'rg -in --pre=invalid foo', 'grep -inZ foo',
     'rtk rg --pre=invalid foo', 'rtk ls && pwd', 'rtk ls "$(pwd)"', 'rtk ls > output',
     'find . -- -exec echo {} "+"', 'find . -fprint output']
   const rpc = session(t, [...safe, ...denied].map(command => ({ name: 'bash', args: { command } })))

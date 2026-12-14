@@ -1,19 +1,17 @@
-# Pi Orchestrator
+<p align="center"><img src="assets/orchestrator-banner.svg" alt="Pi Orchestrator model flow: one model plans, another implements, and the first reviews." width="100%"></p>
 
-> **One model plans. Another builds. The first reviews.**
->
-> Run a deliberate multi-model coding workflow in one [Pi](https://pi.dev/) conversation. No model switching, copied plans or separate chat windows.
+<p align="center"><sub>Inspired by Gemini Orchestrator.</sub></p>
 
-**Experimental** · [Releases](https://github.com/jc-tanedo/pi-orchestrator/releases) · [Quick start](#quick-start) · [Workflow](#the-workflow) · [Model pairs](#choose-your-pair) · [Controls](#commands-and-controls) · [Paseo](#paseo)
+In [Pi](https://pi.dev/), one model can handle all three steps. With a model pair, the first model plans and reviews the changes, and the second implements them.
+
+[Releases](https://github.com/jc-tanedo/pi-orchestrator/releases) · [Quick start](#quick-start) · [Workflow](#the-workflow) · [Model pairs](#choose-your-pair) · [Controls](#commands-and-controls) · [Paseo](#paseo)
 
 > [!WARNING]
-> **Experimental:** Features and behavior may change between releases.
->
-> **Requires LiteLLM:** A Codex sign-in in Pi alone is not enough. This extension discovers supported model families through a Pi provider named `litellm`; it does not provide credentials or model access.
+> **Experimental.** Requires Pi 1.10+, Node.js 22, and a configured `litellm` provider.
 
 ![Scripted Pi-style walkthrough showing Astra planning, Luna implementing, and Astra reviewing. Responses are illustrative, not live model output or test results.](assets/orchestrator-demo.gif)
 
-<p align="center"><sub>Three roles, one conversation. The preview is a scripted illustration with no live model calls.</sub></p>
+<p align="center"><sub>Illustrative scripted interaction; responses are not live model output.</sub></p>
 
 <details>
 <summary>Open the still image</summary>
@@ -41,7 +39,7 @@
    To pin the current experimental release instead:
 
    ```sh
-   pi install git:github.com/jc-tanedo/pi-orchestrator@v0.2.0-experimental.4
+   pi install git:github.com/jc-tanedo/pi-orchestrator@v0.2.0-experimental.5
    ```
 
 3. Run `/reload`, open `/model`, and choose an `orchestrator` model pair. Start with **Astra / Luna**; if only Astra is available, choose **Astra / Astra**.

@@ -2,6 +2,12 @@ import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTo
 
 export default function fakeModels(pi) {
   const script = JSON.parse(process.env.SCRIPT)
+  pi.on('tool_result', async (event, ctx) => {
+    const target = script[step - 1]?.switchTo
+    if (target && event.toolName === 'bash') {
+      await pi.setModel(ctx.modelRegistry.find('orchestrator', target))
+    }
+  })
   pi.registerTool({
     name: 'ctx_execute', label: 'Context Execute', description: 'Scripted Context Mode execution',
     parameters: { type: 'object', properties: { code: { type: 'string' }, success: { type: 'boolean' }, stale: { type: 'boolean' },

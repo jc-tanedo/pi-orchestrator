@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="520" viewBox="0 0 1440 520" role="img" aria-labelledby="title desc">
+  <title id="title">Pi Orchestrator: plan, build, review</title>
+  <desc id="desc">A three-step coding workflow: one model plans, another builds, and the first reviews.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#14221c"/><stop offset="1" stop-color="#203b30"/></linearGradient>
+    <linearGradient id="path" x1="0" x2="1"><stop stop-color="#ef9b69"/><stop offset=".52" stop-color="#c7df83"/><stop offset="1" stop-color="#7cc9ad"/></linearGradient>
+  </defs>
+  <rect width="1440" height="520" rx="34" fill="url(#bg)"/>
+  <g font-family="Space Grotesk, sans-serif">
+    <text x="76" y="83" fill="#bfd595" font-size="17" font-weight="700" letter-spacing="3">PI EXTENSION  /  MODEL ORCHESTRATION</text>
+    <text x="72" y="184" fill="#f5f1e4" font-size="76" font-weight="700" letter-spacing="-3">Pi Orchestrator</text>
+    <text x="78" y="238" fill="#d8e0d4" font-size="25">Planning, implementation, and code review</text>
+    <g transform="translate(80 291)">
+      <rect width="216" height="42" rx="21" fill="#314c3d" stroke="#53745a"/>
+      <circle cx="22" cy="21" r="5" fill="#cadf8b"/>
+      <text x="39" y="27" fill="#e4edda" font-size="15" font-weight="600" letter-spacing="1">EXPERIMENTAL</text>
+      <text x="0" y="78" fill="#9eafa0" font-size="15">Pi 1.10+  ·  Node 22  ·  LiteLLM</text>
+    </g>
+    <g transform="translate(700 78)">
+      <path d="M65 178 C158 20 282 20 352 178 S548 336 650 178" fill="none" stroke="#345343" stroke-width="22" stroke-linecap="round"/>
+      <path d="M65 178 C158 20 282 20 352 178 S548 336 650 178" fill="none" stroke="url(#path)" stroke-width="4" stroke-linecap="round"/>
+      <g transform="translate(0 124)"><rect width="176" height="108" rx="19" fill="#203329" stroke="#648168"/><circle cx="25" cy="26" r="13" fill="#ed9b6e"/><text x="20" y="31" fill="#15221c" font-size="14" font-weight="700">01</text><text x="50" y="31" fill="#f5f1e4" font-size="18" font-weight="700">PLAN</text><text x="22" y="73" fill="#b9c8b7" font-size="15">Model A</text></g>
+      <g transform="translate(264 124)"><rect width="176" height="108" rx="19" fill="#203329" stroke="#648168"/><circle cx="25" cy="26" r="13" fill="#c8df83"/><text x="20" y="31" fill="#15221c" font-size="14" font-weight="700">02</text><text x="50" y="31" fill="#f5f1e4" font-size="18" font-weight="700">BUILD</text><text x="22" y="73" fill="#b9c8b7" font-size="15">Model B</text></g>
+      <g transform="translate(528 124)"><rect width="176" height="108" rx="19" fill="#203329" stroke="#648168"/><circle cx="25" cy="26" r="13" fill="#7cc9ad"/><text x="20" y="31" fill="#15221c" font-size="14" font-weight="700">03</text><text x="50" y="31" fill="#f5f1e4" font-size="18" font-weight="700">REVIEW</text><text x="22" y="73" fill="#b9c8b7" font-size="15">Model A</text></g>
+    </g>
+  </g>
+</svg>

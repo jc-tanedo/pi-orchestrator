@@ -21,7 +21,9 @@ Design work, migrations, explicit reviews, long instructions, and retries use th
 
 A leading Paseo chat history summary stays in context but does not set the effort for the new question. Direct command routing still requires an exact standalone request.
 
-On the first `orchestrator_handoff`, the planner can set `fastPath=true` for an authorized, low-risk operation. Work listed as unverified in the plan is expected work, not a completion gap. The executor can then finish directly at low effort after a successful inspection, including a successful foreground Context Mode `ctx_execute`. Tool errors, nonzero-exit output, background or timed-out partial output, and stale-check evidence still force review. A successful call does not prove the intended outcome; the executor must judge the evidence. An explicit completion handoff still requests review.
+Switching orchestrator pairs mid-request preserves the active role, progress, and attempt count. A new user request starts fresh.
+
+On the first `orchestrator_handoff`, the planner can set `fastPath=true` for an authorized, low-risk operation. Use `decisions` for settled choices and `openDecisions` for outstanding questions. Omit `uncertainty` when there is none; `None` and `N/A` are also treated as empty. Work listed as unverified in the plan is expected work, not a completion gap. The executor can then finish directly at low effort after a successful inspection, including a successful foreground Context Mode `ctx_execute`. Tool errors, nonzero-exit output, background or timed-out partial output, and stale-check evidence still force review. A successful call does not prove the intended outcome; the executor must judge the evidence. An explicit completion handoff still requests review.
 
 The executor can correct regressions it introduced within scope, but reports unrelated issues without fixing them. A normal completion handoff includes `report`, `complete=true`, and six arrays of strings in `evidence`: `changes`, `acceptanceCriteria`, `verification`, `unverified`, `risks`, and `blockers`.
 
@@ -47,7 +49,7 @@ Review starts with acceptance criteria, excerpts from Pi edits, write paths, cha
 <details>
 <summary><strong>Tool access and recovery</strong></summary>
 
-Planners and reviewers can inspect with enabled `read`, `grep`, `find`, `ls`, `bash`, and `codemode` tools. Bash is restricted to a single simple inspection command: `pwd`, `ls`, `find`, `rg`, `grep`, `cat`, `head`, `tail`, `wc`, `file`, `which`, `printf`, `echo`, `node --check`, or read-only Git `status`, `diff`, `log`, `show`, `rev-parse`, `rev-list`, and `ls-files`. Shell chaining, redirection, substitutions, and options that can invoke side effects or write files are rejected. Other direct tools, including `edit` and `write`, are hidden and blocked even through Codemode. This is still not an OS-level sandbox.
+Planners and reviewers can inspect with enabled `read`, `grep`, `find`, `ls`, `bash`, and `codemode` tools. Bash is restricted to a single simple inspection command: `pwd`, `ls`, `find`, `rg`, `grep`, `cat`, `head`, `tail`, `wc`, `file`, `which`, `printf`, `echo`, `node --check`, or read-only Git `status`, `diff`, `log`, `show`, `rev-parse`, `rev-list`, and `ls-files`. `ls`, `rg`, and `grep` accept combined short flags such as `rg -in "foo|bar" README.md` only when each flag is allowed and takes no value. Shell chaining, redirection, substitutions, and options that can invoke side effects or write files are rejected. Other direct tools, including `edit` and `write`, are hidden and blocked even through Codemode. This is still not an OS-level sandbox.
 
 Quoted arguments and combined short flags for `ls` are supported. A single RTK prefix is recognized for `ls`, `git`, and `rg`. The same argument checks apply.
 
@@ -83,7 +85,7 @@ For requests older than the two most recent ones, the provider view shortens suc
 
 Shortening turns off automatically when Pi registers Billion Context's `/acp` command. For other compressors, set `PI_ORCHESTRATOR_CONTEXT=off`.
 
-`/orchestrator-stats` keeps counters in memory by model pair and selected effort. Reloading the extension resets them. Use `/orchestrator-stats json` for per-phase cache reads and input tokens, counts by model and tool, commands in successful batches, policy denials, and execution errors.
+`/orchestrator-stats` keeps counters in memory by model pair and selected effort. Reloading the extension resets them. `fastPathCompleted` counts verified direct completions. `fastPathRejections` counts reasons for declining a shortcut or falling back to review (for example `openDecision`, `unverified`, or `executionError`), without storing the decision text. Use `/orchestrator-stats json` for per-phase cache reads and input tokens, counts by model and tool, commands in successful batches, policy denials, and execution errors.
 
 | Metric | Interpretation |
 | --- | --- |

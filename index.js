@@ -104,7 +104,7 @@ function readOnlyBash(command) {
       if (takesValue.has(option)) {
         if (inlineValue === undefined && !options[++i]) return false
       } else if (arg.startsWith('-') && !allowed.has(arg)) {
-        const cluster = commandName === 'ls' && !arg.startsWith('--') ? [...arg.slice(1)] : []
+        const cluster = ['ls', 'rg', 'grep'].includes(commandName) && !arg.startsWith('--') ? [...arg.slice(1)] : []
         if (!cluster.length || cluster.some(flag => !allowed.has('-' + flag) || takesValue.has('-' + flag))) return false
       }
     }
@@ -269,7 +269,7 @@ Respect user restrictions and authorization. Correct regressions you introduce w
 
 const inspectionRules = `Use Bash and Codemode only for read-only inspection, including nested calls.
 For Bash, use only one approved simple inspection command; never chain commands, redirect output,
-or use substitutions. Git commands are limited to status, diff, log, show, rev-parse, rev-list and ls-files.
+or use substitutions. Use rg -in "foo|bar" README.md for searches and git -C path status --short instead of cd. Batch independent commands separately, not with pipes or &&. Git commands are limited to status, diff, log, show, rev-parse, rev-list and ls-files.
 Never change files, Git state, configuration or external services, run side-effecting commands,
 or bypass restrictions through another tool. Delegate changes via orchestrator_handoff.
 Group related checks automatically when available. Use ctx_batch_execute only for up to five simple, independently read-only Bash inspections with labels and up to five focused queries scoped to this batch. Use a timeout of at most 60000 ms and concurrency up to five, and never use ctx_execute for arbitrary work. Otherwise use enabled read-only tools for small inspections.
@@ -304,7 +304,7 @@ ${answered
 Scale the plan to task complexity. Resolve material ambiguity or missing authorization with the user.
 For changes, call orchestrator_handoff alone with the goal, constraints and verification. Include
 design decisions, acceptance criteria and risks where useful. Leave routine details to execution.
-Report high risk, unresolved decisions or uncertainty in the handoff fields. Set fastPath=true only for explicitly authorized, low-risk routine work with a simple check, such as
+Put settled choices in decisions and outstanding questions in openDecisions. Omit uncertainty when there is none. Report high risk explicitly. Set fastPath=true only for explicitly authorized, low-risk routine work with a simple check, such as
 a previously reviewed push, trivial configuration change or narrow one-file correction. Require review for features, uncertain,
 sensitive or destructive work, and when the user requests it.
 On a blocker, revise only the affected steps or ask for the missing decision.`
@@ -380,7 +380,11 @@ export default function orchestrator(pi) {
   }
   const stats = createStats()
   pi.on('message_end', event => stats.message(event.message))
-  pi.on('agent_settled', () => stats.finish())
+  let requestActive = false
+  pi.on('agent_settled', () => {
+    requestActive = false
+    stats.finish()
+  })
   pi.registerCommand('orchestrator-stats', {
     description: 'Show last request and session totals by pair and preset. Optional argument: json',
     async handler(args, ctx) {
@@ -595,20 +599,29 @@ blockers and evidence to the caller. Do not delegate.`,
       evidence: Type.Optional(evidenceSchema),
       risk: Type.Optional(Type.Union([Type.Literal('low'), Type.Literal('high')])),
       decisions: Type.Optional(evidenceList),
+      openDecisions: Type.Optional(evidenceList),
       uncertainty: Type.Optional(Type.String()),
     }),
-    async execute(_id, { report, complete = false, fastPath = false, evidence, risk, decisions, uncertainty }, _signal, _update, ctx) {
+    async execute(_id, { report, complete = false, fastPath = false, evidence, risk, decisions, openDecisions, uncertainty }, _signal, _update, ctx) {
       // The report is already in the preceding tool call.
       if (!current.executing) recovery.plan = normalizeReport(report)
       stats.handoff()
       const review = current.executing && complete && !evidence?.blockers.length
       const observed = review ? await verification.review(ctx.cwd) : {}
-      const careful = Boolean(observed.stale || current.careful || risk === 'high' || decisions?.length || uncertainty?.trim()
-        || evidence?.changes.length > 1 || ((current.executing || current.reviewing) && evidence?.unverified.length)
-        || evidence?.risks.length || evidence?.blockers.length)
+      // Older planners also put outstanding questions in decisions.
+      const unresolved = openDecisions?.length || decisions?.some(item => /\?|\b(?:unresolved|undecided|pending|TBD)\b/i.test(item))
+      const uncertain = uncertainty?.trim() && !/^(?:none|n\/a)\.?$/i.test(uncertainty.trim())
+      const reason = (observed.stale && 'staleChecks') || (risk === 'high' && 'highRisk')
+        || (unresolved && 'openDecision') || (uncertain && 'uncertainty')
+        || (evidence?.changes.length > 1 && 'multipleChanges')
+        || (evidence?.risks.length && 'risks') || (evidence?.blockers.length && 'blockers')
+        || ((current.executing || current.reviewing) && evidence?.unverified.length && 'unverified')
+        || (current.careful && 'careful')
+      const careful = Boolean(reason)
       const routineReview = Boolean(review && !careful && !current.failures && evidence?.routine && evidence.acceptanceCriteria.length
         && evidence.verification.length && !evidence.risks.length && !evidence.unverified.length)
       const shortcut = fastPath && !careful && !current.executing && current.attempts === 0
+      if (fastPath && !current.executing && !shortcut) stats.rejectFastPath(reason || 'retry')
       const text = review ? 'Review the reported evidence.'
         : current.executing ? 'Assess the blocker and revise the plan or request a decision.'
           : shortcut ? 'Execute within the agreed scope and verify before answering.'
@@ -778,7 +791,11 @@ blockers and evidence to the caller. Do not delegate.`,
     const stalled = current.failures === 1 && event.toolResults.some(m => m.isError)
     if (!stalled && (event.message.stopReason !== 'stop' || event.toolResults.length)) return
     const observed = stalled ? undefined : await verification.review(ctx.cwd)
-    if (current.fastPath && current.checked && observed && !observed.stale) return
+    if (current.fastPath && current.checked && observed && !observed.stale) {
+      stats.completeFastPath()
+      return
+    }
+    if (current.fastPath) stats.rejectFastPath(observed?.stale ? 'staleChecks' : 'unverified')
     return {
       entries: [...event.entries, {
         type: 'custom_message', customType: 'orchestrator-review', display: false,
@@ -815,8 +832,10 @@ blockers and evidence to the caller. Do not delegate.`,
         name: 'Orchestrator (' + plannerLabel + ' → ' + executorLabel + ')',
         thinkingLevels: id === 'astra-astra' ? [...astraPresets.keys()] : ['low', 'medium', 'high', 'xhigh', 'max'],
         route(request, ctx) {
-          let state = request.reason === 'user' ? startRequest(request.messages, current.mode, pi.getActiveTools().includes('bash')) : request.state ?? initial
-          selectedPair = [planner, executor]
+          // Pi restores state per pair. A live continuation belongs to the current request,
+          // even if the user selected a different pair while a tool was running.
+          let state = request.reason === 'user' ? startRequest(request.messages, current.mode, pi.getActiveTools().includes('bash'))
+            : requestActive && request.reason !== 'direct' ? current : request.state ?? initial
           let results = []
           if (request.reason === 'continuation') {
             const last = request.messages.findLastIndex(m => m.role === 'assistant')
@@ -843,7 +862,12 @@ blockers and evidence to the caller. Do not delegate.`,
               || (m.toolName === 'codemode' && m.details?.calls?.some(call => !readOnlyCodemodeCall(call))))
             const unsafeResult = results.some(result => result.isError
               && (wasExecuting || state.reviewing || !deniedInspection(result)))
-            if (unsafeFastPathEvidence || actualFailures || unsafeResult || results.some(m => m.details?.staleChecks || m.toolName === parallelTool)) state = { ...state, careful: true, fastPath: false }
+            const fallback = (results.some(m => m.details?.staleChecks) && 'staleChecks')
+              || (actualFailures && 'executionError') || (unsafeResult && 'toolError')
+              || (unsafeFastPathEvidence && 'unsafeEvidence') || (results.some(m => m.toolName === parallelTool) && 'parallel')
+            if (fallback) state = { ...state, careful: true, fastPath: false }
+            if (wasExecuting && state.fastPath && transfer) stats.rejectFastPath('handoff')
+            if (wasExecuting && fallback && current.fastPath) stats.rejectFastPath(fallback)
             if (state.command && state.careful) {
               state = { ...state, command: undefined, executing: false }
             } else if (results.some(repeatedCallResult)) {
@@ -869,8 +893,10 @@ blockers and evidence to the caller. Do not delegate.`,
               for (const part of request.messages[last]?.content ?? []) {
                 if (part.type !== 'toolCall' || !['write', 'edit'].includes(part.name)) continue
                 const path = part.arguments.path
-                if (state.firstFile && path !== state.firstFile) state = { ...state, careful: true, fastPath: false }
-                else if (!state.firstFile) state = { ...state, firstFile: path }
+                if (state.firstFile && path !== state.firstFile) {
+                  if (state.fastPath) stats.rejectFastPath('multipleChanges')
+                  state = { ...state, careful: true, fastPath: false }
+                } else if (!state.firstFile) state = { ...state, firstFile: path }
               }
               if (state.fastPath && results.length) {
                 const safe = results.every(m => !m.isError && m.toolName !== parallelTool && !m.details?.incompleteExecution)
@@ -896,6 +922,8 @@ blockers and evidence to the caller. Do not delegate.`,
             }
           }
           if (request.reason !== 'direct') {
+            requestActive = true
+            selectedPair = [planner, executor]
             current = state
             stats.route(id + '/' + request.thinkingLevel, state.executing ? 'execution' : state.reviewing ? 'review' : 'planning', request.reason === 'user')
           }

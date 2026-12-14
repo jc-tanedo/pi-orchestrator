@@ -1,6 +1,7 @@
 const counters = () => ({
   requests: 0, durationMs: 0, calls: 0, workerCalls: 0, handoffs: 0, failures: 0,
   blocked: 0, batchedCommands: 0, denials: 0, executionErrors: 0, toolCounts: {}, modelCounts: {},
+  fastPathCompleted: 0, fastPathRejections: {},
   input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: null,
 })
 
@@ -26,7 +27,7 @@ export function createStats() {
     const total = totals[active.key] ??= counters()
     for (const key of Object.keys(total)) {
       if (active[key] != null && typeof active[key] === 'number') total[key] = (total[key] ?? 0) + active[key]
-      else if (key === 'toolCounts' || key === 'modelCounts') {
+      else if (key === 'toolCounts' || key === 'modelCounts' || key === 'fastPathRejections') {
         for (const [name, count] of Object.entries(active[key])) total[key][name] = (total[key][name] ?? 0) + count
       }
     }
@@ -75,6 +76,12 @@ export function createStats() {
       active.denials++
     },
     handoff() { if (active) active.handoffs++ },
+    rejectFastPath(reason) {
+      if (!active) return
+      const counts = active.fastPathRejections
+      counts[reason] = (counts[reason] ?? 0) + 1
+    },
+    completeFastPath() { if (active) active.fastPathCompleted++ },
     finish,
     report(json) {
       const rows = Object.entries(totals).map(([key, row]) => [key, summarize(row)])
@@ -83,6 +90,8 @@ export function createStats() {
       const line = row => [
         (row.durationMs / 1000).toFixed(2) + 's', row.calls + ' calls (' + row.workerCalls + ' worker)',
         row.handoffs + ' handoffs', row.failures + ' tool errors', row.blocked + ' blocked', row.batchedCommands + ' commands batched',
+        row.fastPathCompleted + ' fast completions',
+        ...Object.entries(row.fastPathRejections).map(([reason, count]) => `fast path rejected: ${reason} (${count})`),
         'cache ' + (row.cacheHitRate == null ? 'n/a' : Math.round(row.cacheHitRate * 100) + '%'),
         'reasoning tokens ' + (row.reasoning ?? 'n/a'),
       ].join(' · ')
