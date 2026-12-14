@@ -1,115 +1,141 @@
 # Pi Orchestrator
 
-> [!WARNING]
-> **Experimental.** Features and behavior may change between releases.
+> **One model plans. Another builds. The first reviews.**
 >
-> **Requires LiteLLM.** A Codex sign-in in Pi alone is not enough: this extension only discovers its supported models through a Pi provider named `litellm`. Install/configure the LiteLLM plugin and a matching model catalog as described in [Before you install](#before-you-install).
+> Run a deliberate multi-model coding workflow in one [Pi](https://pi.dev/) conversation. No model switching, copied plans or separate chat windows.
 
-Pi Orchestrator lets you use one model to plan and review a coding task and another to carry it out, all in the same [Pi](https://pi.dev/) conversation. Choose a model pair once. You don't need to switch models or copy the plan between chats.
+**Experimental** · [Releases](https://github.com/jc-tanedo/pi-orchestrator/releases) · [Quick start](#quick-start) · [Workflow](#the-workflow) · [Model pairs](#choose-your-pair) · [Controls](#commands-and-controls) · [Paseo](#paseo)
 
-For example, with **Astra / Luna**, you might ask:
+> [!WARNING]
+> **Experimental:** Features and behavior may change between releases.
+>
+> **Requires LiteLLM:** A Codex sign-in in Pi alone is not enough. This extension discovers supported model families through a Pi provider named `litellm`; it does not provide credentials or model access.
 
-> Add a CSV export to the orders page. Use the current filters, keep the columns in the same order as the table, and cover empty results.
+![Scripted Pi-style walkthrough showing Astra planning, Luna implementing, and Astra reviewing. Responses are illustrative, not live model output or test results.](assets/orchestrator-demo.gif)
 
-Astra plans the change, Luna implements it and checks the result, and Astra reviews the work against those requirements. A question like “Where are the order filters defined?” can get a direct answer without an implementation or review step.
+<p align="center"><sub>Three roles, one conversation. The preview is a scripted illustration with no live model calls.</sub></p>
 
-**Experimental** · [Releases](https://github.com/jc-tanedo/pi-orchestrator/releases) · [Installation](#installation) · [Model pairs](#model-pairs) · [Controls](#controls) · [Paseo](#paseo) · [Troubleshooting](#troubleshooting)
+<details>
+<summary>Open the still image</summary>
 
-## Before you install
+![Still image of the illustrative Pi Orchestrator walkthrough at the review step. The sample response is scripted.](assets/orchestrator-cover.png)
 
-- **Pi and Node.js:** Supported setup for this release: Pi 1.10.0 with Node.js 22. Paseo is optional.
-- **Model access:** Pi needs a configured provider named `litellm` with a stable model for each family in your chosen pair. The extension doesn't supply credentials or models.
-- **Catalog names:** Model IDs must match `chatgpt/gpt-<version>-<family>`, for example `chatgpt/gpt-6.3-astra`. Versions are numeric. Preview builds and arbitrary aliases don't match. The four pairs below are built in; you can't substitute unrelated model IDs.
+</details>
 
-To see which models Pi can access:
+## Quick start
 
-```sh
-pi --list-models litellm
-```
+**Before you begin:** Pi 1.10.0 and Node.js 22. Paseo is optional. Configure the `litellm` provider in Pi (see the [Pi provider docs](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/providers.md)) with stable Astra, Sol or Luna models. Model IDs must match `chatgpt/gpt-<numeric-version>-<family>`; for example, `chatgpt/gpt-6.3-astra`. Preview builds and arbitrary aliases are not supported.
 
-## Installation
+1. Confirm Pi can see your LiteLLM models:
 
-Install from the default branch over HTTPS. No SSH key is required.
+   ```sh
+   pi --list-models litellm
+   ```
 
-```sh
-pi install git:github.com/jc-tanedo/pi-orchestrator
-```
+2. Install the extension over HTTPS (no SSH key required):
 
-To pin this prerelease instead:
+   ```sh
+   pi install git:github.com/jc-tanedo/pi-orchestrator
+   ```
 
-```sh
-pi install git:github.com/jc-tanedo/pi-orchestrator@v0.2.0-experimental.4
-```
+   To pin the current experimental release instead:
 
-Start a new Pi session or run `/reload`. Open the model picker with `/model` and choose an `orchestrator` entry. If you have only Astra, choose **Astra / Astra**. Ask for work as you normally would. To return to a single model, select it in the same picker.
+   ```sh
+   pi install git:github.com/jc-tanedo/pi-orchestrator@v0.2.0-experimental.4
+   ```
 
-## Model pairs
+3. Run `/reload`, open `/model`, and choose an `orchestrator` model pair. Start with **Astra / Luna**; if only Astra is available, choose **Astra / Astra**.
 
-| Select in Pi | Plans and reviews | Implements and runs workers |
+This is Pi's actual model picker, captured with an isolated scripted catalog. The entries are fixture data, not a live availability claim.
+
+![Pi 1.10.0 model picker with the Orchestrator Astra / Luna pair selected above example LiteLLM catalog entries. Captured offline with fixture models, not a live model listing.](assets/pi-model-picker.png)
+
+Now ask for work as usual. To return to a single model, select it in the same model picker.
+
+## The workflow
+
+The first model answers questions and decides when to delegate. For a coding task, it scopes the request, the second model implements and checks the change, and the first model reviews the completion evidence. Straightforward, low-risk tasks can take a shorter verified path.
+
+| Role | What it does |
+| --- | --- |
+| **Planner / reviewer** | Clarifies scope, sets acceptance criteria, and checks the outcome against the request. |
+| **Executor** | Makes the planned changes, runs relevant checks, and reports evidence. |
+| **Workers** | Optionally handle independent work in parallel when the task benefits from it. |
+
+A question such as “Where are the order filters defined?” can get a direct answer. For a change, try a concrete request such as:
+
+> Add a CSV export to the orders page. Keep the current filters and column order, and cover empty results.
+
+## Choose your pair
+
+| Pi model | Plans and reviews | Implements and runs workers |
 | --- | --- | --- |
 | `orchestrator/astra-astra` | Astra | Astra |
 | `orchestrator/astra-luna` | Astra | Luna |
 | `orchestrator/sol-luna` | Sol | Luna |
 | `orchestrator/astra-sol` | Astra | Sol |
 
-The first model handles questions and decides when to delegate. The second can finish a routine task directly after a successful check. For changes that need a separate review, say so in your request.
+The newest matching stable model version is selected when a session starts. It stays fixed for that session; start a new one or run `/orchestrator-refresh` to pick up a newer catalog version.
 
-Pi Orchestrator selects the newest matching stable version of each family at session start. Versions stay fixed until you start a new session or run `/orchestrator-refresh`.
+<details>
+<summary>Reasoning effort for Astra / Astra</summary>
 
-### Reasoning effort
+The effort setting is an upper limit; simple requests may use less. With the same-model pair, the planner and reviewer can use more reasoning than the executor:
 
-The effort setting is an upper limit. Simple requests can use less reasoning. Mixed pairs use the same limit for both roles. **Astra / Astra** lets you reserve more reasoning for planning and review:
-
-| Effort | Planning and review | Implementation and workers |
+| Pi effort | Planning and review | Implementation and workers |
 | --- | --- | --- |
 | Low | `high` | `low` |
 | Medium | `xhigh` | `medium` |
 | High | `max` | `high` |
 
-## Controls
+For mixed pairs, the selected effort limit applies to both roles.
 
-**Execution mode** determines whether independent parts of a task can run in parallel. It doesn't change the selected models or reasoning effort.
+</details>
 
-| Pi command | Effect |
+## Commands and controls
+
+Execution mode affects parallel work, not your model pair or reasoning effort.
+
+| Command | Effect |
 | --- | --- |
 | `/orchestrator-mode auto` | Let the model decide when parallel work is worthwhile (default). |
 | `/orchestrator-mode sequential` | Keep work in the main conversation without parallel workers. |
 | `/orchestrator-mode parallel` | Prefer up to five workers for independent tasks. |
-| `/orchestrator-limit` | Show the current execution attempt limit. |
-| `/orchestrator-limit 3` | Allow up to three delegations to the executor per request. This is not a token or spending cap. |
-| `/orchestrator-limit unlimited` | Restore the default of no attempt limit. |
-| `/orchestrator-stats` | Show calls, timing and token usage for the last request and session. Add `json` for raw counters. |
+| `/orchestrator-limit` | Show the current delegation-attempt limit. |
+| `/orchestrator-limit 3` | Limit the executor to three delegations for the request. This is not a token or spending cap. |
+| `/orchestrator-limit unlimited` | Restore the default: no attempt limit. |
+| `/orchestrator-stats` | Show timing, calls and token usage for the last request and session; add `json` for raw counters. |
 | `/orchestrator-refresh` | Refresh the LiteLLM catalog and select the latest matching versions. |
 
-Planning, review and workers can increase latency and model usage. Statistics are collected automatically in memory and reset when the extension reloads.
+Statistics are collected automatically in memory and reset when Pi reloads the extension. Planning, review and parallel workers may add latency and model usage.
 
 > [!WARNING]
-> **The extension is not a sandbox.** Planning and review block direct edits and restrict Bash to simple, approved read-only inspection commands; Codemode nested calls are subject to the same tool restrictions. Workers share the filesystem, and these checks are not an OS-level security boundary. Disable tools in Pi or use an isolated environment if you need to prevent changes to files or external services.
+> **This extension is not a sandbox.** Planning and review block direct edits and restrict Bash to simple, approved read-only inspection commands. Workers share the filesystem, and these checks are not an OS-level security boundary. Disable tools in Pi or use an isolated environment if you need to prevent file or external-service changes.
 
 ## Paseo
 
-You can select an Orchestrator model in Paseo once the extension is installed in the Pi environment used by your agent. The optional [Paseo companion](paseo-plugin/OVERVIEW.md) adds **Execution** and **Auto follow-up** controls to the composer. On narrow screens, look in the overflow menu.
+Paseo is optional. Install the extension in the Pi environment used by your agent. The [Paseo companion plugin](paseo-plugin/OVERVIEW.md) adds **Execution** and **Auto follow-up** controls to the composer; on narrow screens, find them in the overflow menu.
 
-To add those controls, run this on the Paseo daemon host, replacing the path with your local checkout:
+On the Paseo daemon host, install the companion from your local checkout:
 
 ```sh
 paseo plugin install /path/to/pi-orchestrator/paseo-plugin
 ```
 
-### Optional follow-up suggestions
+<details>
+<summary>Optional auto follow-up suggestions</summary>
 
-Suggestions are off by default. When enabled, the selected model provider receives text from your latest request and the assistant's reply to suggest a next message. Accepting a suggestion fills an empty draft for editing. It never sends the message or replaces an existing draft.
+Auto follow-up is off by default. When enabled, the selected provider uses your latest request and assistant reply to suggest a next message. Accepting a suggestion fills an empty draft; it never sends the message or replaces a non-empty draft. In Pi, choose a direct model with `/orchestrator-followup model`, then use `/orchestrator-followup on` or `/orchestrator-followup off`. Press **Tab** or **Right Arrow** to accept. In Paseo, choose a model under **Auto follow-up** and select a suggestion above the composer.
 
-- **Pi:** Choose a direct model with `/orchestrator-followup model`, then use `/orchestrator-followup on` or `/orchestrator-followup off`. Press **Tab** or **Right Arrow** to accept a suggestion.
-- **Paseo:** Choose a model under **Auto follow-up** and select a suggestion above the composer to use it.
+</details>
 
 ## Troubleshooting
 
-| Symptom | What to check |
+| Symptom | Try this |
 | --- | --- |
-| No Orchestrator entries in the picker | Run `/reload` and confirm the extension is installed in the Pi environment you're using. For Paseo, check the daemon host. |
-| `No stable LiteLLM model found` | Compare the provider name and model IDs with the [catalog requirements](#before-you-install). Both families in a mixed pair must be available. |
-| The picker shows an older model version | Run `/orchestrator-refresh`. In Paseo, refresh the Pi provider catalog as well. |
-| A Context Mode tool is unavailable during planning | Context Mode tools are reserved for execution. Ask the assistant to delegate the check if it needs one of those tools. |
+| No Orchestrator models appear | Confirm Pi 1.10.0+, Node.js 22 and the Pi environment; run `/reload`. In Paseo, check the daemon host. |
+| `No stable LiteLLM model found` | Confirm the provider is named `litellm`, and that its model IDs match the required family format. Both models in a mixed pair must be available. |
+| An older model version is selected | Run `/orchestrator-refresh`. In Paseo, refresh the Pi provider catalog too. |
+| A Context Mode tool is unavailable during planning | Context Mode tools are for execution. Ask the assistant to delegate the check. |
 
-See the [technical reference](docs/reference.md) for routing, verification, worker limits, context management and development documentation.
+For implementation details, verification behavior, worker limits, context management and development notes, see the [technical reference](docs/reference.md).
