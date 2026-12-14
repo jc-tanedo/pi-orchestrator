@@ -7,11 +7,11 @@ In [Pi](https://pi.dev/), an orchestrator virtual model splits each coding turn 
 [Releases](https://github.com/jc-tanedo/pi-orchestrator/releases) · [Quick start](#quick-start) · [Architecture](#architecture) · [Model pairs](#choose-your-pair) · [Commands](#commands-and-configuration) · [Troubleshooting](#troubleshooting)
 
 > [!WARNING]
-> **Experimental.** Requires Pi 1.10+, Node.js 22, and a configured `litellm` provider for built-in pairs. Custom pairs work with any direct models available in Pi.
+> **Experimental.** Requires Pi 1.10+, Node.js 22, and any logged-in `litellm`, `openai-codex` (ChatGPT Plus/Pro), or `anthropic` (Claude OAuth/API key) provider for built-in pairs (only sets whose backing provider is available are shown). Custom pairs work with any direct models available in Pi.
 
 ## Quick start
 
-**Before you begin:** Pi 1.10.0+ and Node.js 22. For the four built-in pairs, configure the `litellm` provider in Pi (see the [Pi provider docs](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/providers.md)) with stable Astra, Sol, or Luna models matching `chatgpt/gpt-<numeric-version>-<family>` (for example, `chatgpt/gpt-6.3-astra`). Preview builds and arbitrary aliases are ignored by built-in pair discovery.
+**Before you begin:** Pi 1.10.0+ and Node.js 22. Built-in presets work with logged-in `litellm`, `openai-codex`, or `anthropic` providers in Pi (see the [Pi provider docs](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/providers.md)) exposing stable GPT (`gpt-<version>-<family>` / `chatgpt/gpt-<version>-<family>`) or Claude (`claude-<family>-<version>` / `anthropic/claude-<family>-<version>`) models. Preview builds, dated snapshots, and arbitrary aliases are ignored by built-in pair discovery.
 
 1. Confirm Pi can see your models:
 
@@ -64,23 +64,43 @@ Key design choices:
 
 ## Choose your pair
 
-| Pi model | Plans | Executes |
-| --- | --- | --- |
-| `orchestrator/astra-astra` | Astra | Astra |
-| `orchestrator/astra-luna` | Astra | Luna |
-| `orchestrator/sol-luna` | Sol | Luna |
-| `orchestrator/astra-sol` | Astra | Sol |
+Built-in pairs are grouped by virtual provider and only appear when their backing provider is logged in:
 
-Built-in pairs select the newest matching stable LiteLLM model version at session start and stay pinned until you start a new session or run `/orchestrator-refresh`.
+- **`orchestrator`**: LiteLLM GPT and Claude presets (plus your custom pairs)
+- **`orchestrator-chatgpt`**: Direct ChatGPT Plus/Pro (`openai-codex`) GPT presets
+- **`orchestrator-anthropic`**: Direct Claude (`anthropic`) presets
+
+**GPT presets** (`orchestrator` & `orchestrator-chatgpt`):
+
+| Pair ID | Plans | Executes |
+| --- | --- | --- |
+| `astra-astra` | Astra | Astra |
+| `astra-luna` | Astra | Luna |
+| `sol-luna` | Sol | Luna |
+| `astra-sol` | Astra | Sol |
+
+**Anthropic presets** (`orchestrator` & `orchestrator-anthropic`):
+
+| Pair ID | Plans | Executes |
+| --- | --- | --- |
+| `fable-haiku` | Fable | Haiku |
+| `fable-sonnet` | Fable | Sonnet |
+| `fable-fable` | Fable | Fable |
+| `opus-haiku` | Opus | Haiku |
+| `opus-sonnet` | Opus | Sonnet |
+| `sonnet-haiku` | Sonnet | Haiku |
+| `opus-opus` | Opus | Opus |
+
+Built-in pairs select the newest matching stable model version from their backing provider at session start and stay pinned until you start a new session or run `/orchestrator-refresh`.
 
 ### Custom pairs
 
 Run `/orchestrator-create`, choose a planner and an executor from available direct models, and enter a name such as `My Team` to select `orchestrator/my-team` in `/model`. Custom pairs save exact `provider/model` IDs in `orchestrator-pairs/` under Pi's agent directory and can mix providers or repeat the same model. Use `/orchestrator-pairs` to inspect or update saved pairs.
 
 <details>
-<summary>Reasoning effort for Astra / Astra</summary>
+<summary>Reasoning effort for same-model pairs (Astra / Astra, Fable / Fable, Opus / Opus)</summary>
 
-For `orchestrator/astra-astra`, Pi's thinking level selects preset effort pairs:
+For built-in same-model pairs (`astra-astra`, `fable-fable`, `opus-opus`), Pi's thinking level selects preset effort pairs:
 
 | Pi effort | Plan mode | Execute mode |
 | --- | --- | --- |
@@ -100,7 +120,7 @@ For mixed pairs and custom pairs, the selected thinking level applies to both ro
 | `/orchestrator-pairs` | List and edit saved custom pairs. |
 | `/orchestrator-limit` | Show or set the maximum planner-to-executor handoffs per user request (`<N>` or `unlimited`). |
 | `/orchestrator-stats` | Show timing, calls, handoffs, blocks, errors, and cache share by pair/thinking level and phase (`json` for raw output). |
-| `/orchestrator-refresh` | Refresh the LiteLLM catalog and select the latest matching model versions. |
+| `/orchestrator-refresh` | Refresh orchestrator model versions from configured providers (`litellm`, `openai-codex`, `anthropic`). |
 | `PI_ORCHESTRATOR_MAX_ATTEMPTS` | Optional environment variable setting the default per-request handoff cap (positive integer or `unlimited`, default `unlimited`). |
 
 ## Troubleshooting
@@ -108,7 +128,7 @@ For mixed pairs and custom pairs, the selected thinking level applies to both ro
 | Symptom | Fix |
 | --- | --- |
 | No Orchestrator models appear | Confirm Pi 1.10.0+ and Node.js 22, then run `/reload`. |
-| `No stable LiteLLM model found` | Confirm the provider is named `litellm`, both models in the pair exist, and model IDs match `chatgpt/gpt-<version>-<family>`. |
+| `No stable <provider> model found` | Confirm the backing provider (`litellm`, `openai-codex`, or `anthropic`) is logged in and exposes matching stable GPT or Claude model IDs. |
 | An older model version stays selected | Run `/orchestrator-refresh` to pick up newly added stable versions. |
 | An edit is blocked with a Plan mode message | Plan mode refuses `edit`, `write`, and `apply_patch` until the planner hands off with `exit_plan_mode`. |
 | `Execution limit reached` | Raise or remove the handoff cap with `/orchestrator-limit unlimited` (or `PI_ORCHESTRATOR_MAX_ATTEMPTS`). |

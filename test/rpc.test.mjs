@@ -33,6 +33,9 @@ function session(t, script = [], options = {}) {
     stdio: ['pipe', 'pipe', 'inherit'],
     env: {
       EXTRA_PROVIDER: options.extra ? '1' : '',
+      LITELLM_CLAUDE: options.litellmClaude ? '1' : '',
+      OPENAI_CODEX: options.openaiCodex ? '1' : '',
+      ANTHROPIC: options.anthropic ? '1' : '',
       SCRIPT: JSON.stringify(script),
       PATH: process.env.PATH,
       HOME: home,
@@ -409,6 +412,16 @@ test('built-in pairs, astra-astra effort presets, and /orchestrator-refresh work
   const { models } = await rpc('get_available_models')
   const ids = models.filter(m => m.provider === 'orchestrator').map(m => m.id).sort()
   assert.deepEqual(ids, ['astra-astra', 'astra-luna', 'astra-sol', 'sol-luna'])
+  assert.equal(models.some(m => m.provider === 'orchestrator-chatgpt' || m.provider === 'orchestrator-anthropic'), false)
+  const builtIns = Object.fromEntries(
+    models.filter(m => m.provider === 'orchestrator').map(m => [m.id, m.name]),
+  )
+  assert.deepEqual(builtIns, {
+    'astra-luna': 'Astra 6.10 → Luna 6',
+    'sol-luna': 'Sol 6.10 → Luna 6',
+    'astra-sol': 'Astra 6.10 → Sol 6.10',
+    'astra-astra': 'Astra 6.10 → Astra 6.10',
+  })
 
   for (const [pair, expected] of [
     ['astra-luna', ['chatgpt/gpt-6.10-astra', 'chatgpt/gpt-6-luna']],
@@ -521,7 +534,7 @@ test('custom pairs create, persist, repair, and reject invalid/duplicate names',
   })
   await rpc('prompt', { message: '/orchestrator-create' })
   const pair = (await rpc('get_available_models')).models.find(m => m.provider === 'orchestrator' && m.id === 'my-team')
-  assert.match(pair?.name, /My Team/)
+  assert.equal(pair?.name, 'My Team (gpt-6.3-astra → gpt-6-luna)')
 
   const again = session(t, [exitPlan, null], { home, extra: true })
   await again('set_model', { provider: 'orchestrator', modelId: 'my-team' })
@@ -644,4 +657,115 @@ test('protocol prompt survives when an earlier extension forces systemPrompt in 
   const direct = assistantPayloads(directMsgs)[0]
   assert.match(direct.system, /<earlier_ext>hello<\/earlier_ext>/)
   assert.doesNotMatch(direct.system, /<orchestrator>/)
+})
+
+test('openai-codex login exposes orchestrator-chatgpt pairs alongside LiteLLM with effort presets and isolated stats', async t => {
+  const home = temporaryHome('orchestrator-codex-')
+  const writeBlocked = { name: 'write', args: { path: 'codex.txt', content: 'no' } }
+  const writeAllowed = { name: 'write', args: { path: 'codex.txt', content: 'ok' } }
+  const rpc = session(t, [writeBlocked, exitPlan, writeAllowed, null, exitPlan, null], { home, openaiCodex: true })
+  const { models } = await rpc('get_available_models')
+  assert.equal(models.some(m => m.provider === 'orchestrator' && m.id === 'astra-luna'), true)
+  const codexPairs = Object.fromEntries(
+    models.filter(m => m.provider === 'orchestrator-chatgpt').map(m => [m.id, m.name]),
+  )
+  assert.deepEqual(codexPairs, {
+    'astra-luna': 'Astra 6.3 → Luna 6',
+    'sol-luna': 'Sol 6.2 → Luna 6',
+    'astra-sol': 'Astra 6.3 → Sol 6.2',
+    'astra-astra': 'Astra 6.3 → Astra 6.3',
+  })
+
+  await rpc('set_model', { provider: 'orchestrator-chatgpt', modelId: 'astra-luna' })
+  await rpc('set_thinking_level', { level: 'high' })
+  const msgs = await rpc('prompt', { message: 'Write codex.txt' })
+  const writes = msgs.filter(m => m.toolName === 'write')
+  assert.equal(writes[0].isError, true)
+  assert.match(writes[0].content[0].text, /plan mode/i)
+  assert.equal(writes[1].isError, false)
+  assert.equal(readFileSync(join(home, 'codex.txt'), 'utf8'), 'ok')
+  assert.deepEqual(
+    msgs.filter(m => m.role === 'assistant').map(m => m.provider + '/' + m.model),
+    ['openai-codex/gpt-6.3-astra', 'openai-codex/gpt-6.3-astra', 'openai-codex/gpt-6-luna', 'openai-codex/gpt-6-luna'],
+  )
+  const { totals } = await rpc('prompt', { message: '/orchestrator-stats json' })
+  assert.equal(totals['orchestrator-chatgpt/astra-luna/high'].calls, 4)
+  assert.equal(totals['orchestrator-chatgpt/astra-luna/high'].handoffs, 1)
+  assert.equal(totals['orchestrator-chatgpt/astra-luna/high'].blocked, 1)
+
+  await rpc('set_model', { provider: 'orchestrator-chatgpt', modelId: 'astra-astra' })
+  await rpc('set_thinking_level', { level: 'medium' })
+  const payloads = assistantPayloads(await rpc('prompt', { message: 'Hard task' }))
+  assert.deepEqual(payloads.map(p => p.model), ['gpt-6.3-astra', 'gpt-6.3-astra'])
+  assert.deepEqual(payloads.map(p => p.effort), ['xhigh', 'medium'])
+})
+
+test('anthropic login and LiteLLM Claude models expose all 7 Anthropic presets and effort presets', async t => {
+  const rpc = session(t, [exitPlan, null, exitPlan, null, exitPlan, null], { anthropic: true, litellmClaude: true })
+  const { models } = await rpc('get_available_models')
+  const anthropicPairs = Object.fromEntries(
+    models.filter(m => m.provider === 'orchestrator-anthropic').map(m => [m.id, m.name]),
+  )
+  assert.deepEqual(anthropicPairs, {
+    'fable-haiku': 'Fable 5.2 → Haiku 5.5',
+    'fable-sonnet': 'Fable 5.2 → Sonnet 5.5',
+    'fable-fable': 'Fable 5.2 → Fable 5.2',
+    'opus-haiku': 'Opus 5.5 → Haiku 5.5',
+    'opus-sonnet': 'Opus 5.5 → Sonnet 5.5',
+    'sonnet-haiku': 'Sonnet 5.5 → Haiku 5.5',
+    'opus-opus': 'Opus 5.5 → Opus 5.5',
+  })
+  const litellmIds = models.filter(m => m.provider === 'orchestrator').map(m => m.id).sort()
+  assert.deepEqual(litellmIds, [
+    'astra-astra', 'astra-luna', 'astra-sol',
+    'fable-fable', 'fable-haiku', 'fable-sonnet',
+    'opus-haiku', 'opus-opus', 'opus-sonnet',
+    'sol-luna', 'sonnet-haiku',
+  ])
+
+  await rpc('set_model', { provider: 'orchestrator-anthropic', modelId: 'opus-sonnet' })
+  await rpc('set_thinking_level', { level: 'high' })
+  const task1 = await rpc('prompt', { message: 'Task 1' })
+  assert.deepEqual(
+    task1.filter(m => m.role === 'assistant').map(m => m.provider + '/' + m.model),
+    ['anthropic/claude-opus-5-5', 'anthropic/claude-sonnet-5-5'],
+  )
+
+  await rpc('set_model', { provider: 'orchestrator-anthropic', modelId: 'fable-fable' })
+  await rpc('set_thinking_level', { level: 'low' })
+  const task2 = await rpc('prompt', { message: 'Task 2' })
+  assert.deepEqual(
+    task2.filter(m => m.role === 'assistant').map(m => m.provider + '/' + m.model),
+    ['anthropic/claude-fable-5-2', 'anthropic/claude-fable-5-2'],
+  )
+  assert.deepEqual(assistantPayloads(task2).map(p => p.effort), ['high', 'low'])
+
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'opus-haiku' })
+  await rpc('set_thinking_level', { level: 'high' })
+  const task3 = await rpc('prompt', { message: 'Task 3' })
+  assert.deepEqual(
+    task3.filter(m => m.role === 'assistant').map(m => m.provider + '/' + m.model),
+    ['litellm/anthropic/claude-opus-5-5', 'litellm/anthropic/claude-haiku-5-5'],
+  )
+})
+
+test('custom pairs exclude all orchestrator virtual providers and reserve built-in Anthropic pair names', async t => {
+  const home = temporaryHome('orchestrator-custom-reserved-')
+  const notices = []
+  const answers = [customPlanner, customExecutor, 'Opus Sonnet']
+  const rpc = session(t, [], {
+    home,
+    extra: true,
+    openaiCodex: true,
+    anthropic: true,
+    notify: msg => notices.push(msg),
+    dialog(event) {
+      if (event.method === 'select') {
+        assert(!event.options.some(id => /^orchestrator(?:-(?:chatgpt|anthropic))?\//.test(id)))
+      }
+      return answers.shift()
+    },
+  })
+  await rpc('prompt', { message: '/orchestrator-create' })
+  assert.equal(notices.some(msg => msg.includes('already in use')), true)
 })

@@ -17,14 +17,14 @@ All routing state is pure and stored on Pi's session branch via `pi.virtual-mode
 
 ## Tool access and prompt stability
 
-- **Static prompt & tool declarations:** `before_agent_start` ensures `exit_plan_mode` and `request_plan_review` are active whenever an `orchestrator` model is selected and sets `systemPromptOptions.sections.orchestrator` to the static `PROTOCOL_PROMPT`. Switching back to a direct model removes both tools and deletes the `orchestrator` prompt section. Neither system prompt sections nor tool declarations change between `plan` and `execute` phases, keeping provider prompt prefixes cache-stable.
+- **Static prompt & tool declarations:** `before_agent_start` ensures `exit_plan_mode` and `request_plan_review` are active whenever an orchestrator virtual provider (`orchestrator`, `orchestrator-chatgpt`, `orchestrator-anthropic`) is selected and sets `systemPromptOptions.sections.orchestrator` to the static `PROTOCOL_PROMPT`. Switching back to a direct model removes both tools and deletes the `orchestrator` prompt section. Neither system prompt sections nor tool declarations change between `plan` and `execute` phases, keeping provider prompt prefixes cache-stable.
 - **Unconditional edit gate:** In `plan` mode, `tool_call` blocks `edit`, `write`, `apply_patch` (including nested `codemode` calls), and `request_plan_review`. Observational tools (`read`, `grep`, `find`, `ls`, `bash`, `codemode`, `ctx_execute`) remain allowed. Policy denials are tracked per tool-call ID so blocked calls (including nested `codemode` denials) never count as execution failures or trigger stall escalation.
 - **Execute mode guards:** `tool_call` blocks `exit_plan_mode` in `execute` mode so the executor uses `request_plan_review` to hand back.
 
 ## Branching, pair switches, and statistics
 
-- **Branch isolation:** Every non-new, non-direct `route()` call, plus `tool_call` and `turn_end`, reads the latest `orchestrator` state from `ctx.sessionManager.getBranch()`. This branch-wide state is authoritative across virtual-model pairs, so navigating session branches (`/tree`) restores that branch's phase rather than using stale per-pair state.
-- **Mid-request pair switching:** Switching between `orchestrator/*` pairs mid-request preserves the active phase on the branch.
+- **Branch isolation:** Every non-new, non-direct `route()` call, plus `tool_call` and `turn_end`, reads the latest `orchestrator` state across all orchestrator virtual providers (`orchestrator`, `orchestrator-chatgpt`, `orchestrator-anthropic`) from `ctx.sessionManager.getBranch()`. This branch-wide state is authoritative across virtual-model pairs, so navigating session branches (`/tree`) restores that branch's phase rather than using stale per-pair state.
+- **Mid-request pair switching:** Switching between orchestrator pairs (across `orchestrator`, `orchestrator-chatgpt`, or `orchestrator-anthropic`) mid-request preserves the active phase on the branch.
 - **Stats (`/orchestrator-stats`):** Tracks per-request and session totals in memory by `<pair>/<thinkingLevel>`, with `plan` and `execute` breakdowns (`calls`, `durationMs`, `handoffs`, `failures`, `blocked`, `toolCounts`, `modelCounts`, token counts, and `cacheHitRate`). A pair or thinking-level change mid-request is attributed to the active pair/level for each model call; nested Codemode calls are counted through their top-level Codemode result.
 
 ## Modules

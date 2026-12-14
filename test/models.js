@@ -29,12 +29,26 @@ export default function fakeModels(pi) {
     'gpt-6-luna', 'gpt-7-luna-preview',
   ]
 
-  const registerProvider = (provider = 'litellm') => pi.registerProvider(provider, {
+  const litellmClaudeIds = process.env.LITELLM_CLAUDE === '1'
+    ? [
+        'anthropic/claude-fable-5-2',
+        'anthropic/claude-opus-5-5',
+        'anthropic/claude-opus-4-5-20251101',
+        'anthropic/claude-sonnet-5-5',
+        'anthropic/claude-haiku-5-5',
+        'claude-opus-5',
+      ]
+    : []
+
+  const registerProvider = (provider = 'litellm', ids = [
+    ...modelIds.map(id => 'chatgpt/' + id),
+    ...(provider === 'litellm' ? litellmClaudeIds : []),
+  ]) => pi.registerProvider(provider, {
     baseUrl: 'https://unused.invalid',
     apiKey: 'fixture',
     api: 'scripted-' + provider,
-    models: modelIds.map(id => ({
-      id: 'chatgpt/' + id,
+    models: ids.map(id => ({
+      id,
       name: id,
       reasoning: true,
       thinkingLevelMap: { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' },
@@ -84,6 +98,17 @@ export default function fakeModels(pi) {
 
   registerProvider()
   if (process.env.EXTRA_PROVIDER) registerProvider('other')
+  if (process.env.OPENAI_CODEX === '1') {
+    registerProvider('openai-codex', ['gpt-6.3-astra', 'gpt-7.0-astra-preview', 'gpt-6.2-sol', 'gpt-6-luna'])
+  }
+  if (process.env.ANTHROPIC === '1') {
+    registerProvider('anthropic', [
+      'claude-fable-5', 'claude-fable-5-2',
+      'claude-opus-4-5-20251101', 'claude-opus-5', 'claude-opus-5-5',
+      'claude-sonnet-5-5',
+      'claude-haiku-4-5-20251001', 'claude-haiku-5-5',
+    ])
+  }
 
   pi.registerCommand('test-add-new-model', {
     description: 'Add a newer Astra fixture model',

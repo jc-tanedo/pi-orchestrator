@@ -15,31 +15,48 @@ import {
 } from './router.js'
 import { createStats } from './stats.js'
 
-const selected = ctx => ctx.model?.provider === 'orchestrator'
-const pairs = [['Astra', 'Luna'], ['Sol', 'Luna'], ['Astra', 'Sol'], ['Astra', 'Astra']]
-const astraPresets = new Map([
+const ORCHESTRATOR_PROVIDERS = new Set(['orchestrator', 'orchestrator-chatgpt', 'orchestrator-anthropic'])
+const isOrchestratorProvider = provider => ORCHESTRATOR_PROVIDERS.has(provider)
+const selected = ctx => isOrchestratorProvider(ctx.model?.provider)
+const gptPairs = [['Astra', 'Luna'], ['Sol', 'Luna'], ['Astra', 'Sol'], ['Astra', 'Astra']]
+const anthropicPairs = [
+  ['Fable', 'Haiku'], ['Fable', 'Sonnet'], ['Fable', 'Fable'],
+  ['Opus', 'Haiku'], ['Opus', 'Sonnet'], ['Sonnet', 'Haiku'], ['Opus', 'Opus'],
+]
+const sameModelPresets = new Map([
   ['low', { planner: 'high', executor: 'low' }],
   ['medium', { planner: 'xhigh', executor: 'medium' }],
   ['high', { planner: 'max', executor: 'high' }],
 ])
-const roleEfforts = (id, level) => id === 'astra-astra' ? astraPresets.get(level) ?? astraPresets.get('medium') : undefined
+const roleEfforts = (planner, executor, custom, level) => !custom && planner === executor
+  ? sameModelPresets.get(level) ?? sameModelPresets.get('medium')
+  : undefined
 const pairId = ([planner, executor]) => (planner + '-' + executor).toLowerCase()
-const modelPattern = family => new RegExp('^chatgpt/gpt-(\\d+(?:\\.\\d+)*)-' + family.toLowerCase() + '$')
+const gptPattern = (prefix, family) => new RegExp('^' + prefix + 'gpt-(\\d+(?:\\.\\d+)*)-' + family.toLowerCase() + '$')
+const claudePattern = (prefix, family) => new RegExp('^' + prefix + 'claude-' + family.toLowerCase() + '-(\\d{1,3}(?:[.-]\\d{1,3})*)$')
+const presetGroups = [
+  { virtualProvider: 'orchestrator', sourceProvider: 'litellm', pairs: gptPairs, pattern: family => gptPattern('chatgpt/', family) },
+  { virtualProvider: 'orchestrator', sourceProvider: 'litellm', pairs: anthropicPairs, pattern: family => claudePattern('(?:anthropic/)?', family) },
+  { virtualProvider: 'orchestrator-chatgpt', sourceProvider: 'openai-codex', pairs: gptPairs, pattern: family => gptPattern('', family) },
+  { virtualProvider: 'orchestrator-anthropic', sourceProvider: 'anthropic', pairs: anthropicPairs, pattern: family => claudePattern('', family) },
+]
+const snapshotKey = (sourceProvider, family) => `${sourceProvider}:${family}`
 
 class MissingFamilyModelError extends Error {
-  constructor(family) {
-    super('No stable LiteLLM model found for family ' + family)
+  constructor(sourceProvider, family) {
+    super(`No stable ${sourceProvider} model found for family ${family}`)
+    this.sourceProvider = sourceProvider
     this.family = family
   }
 }
 
-function latestModel(registry, family) {
-  const pattern = modelPattern(family)
+function latestModel(registry, sourceProvider, family, pattern) {
+  const regex = pattern(family)
   const candidates = registry.getAvailable()
-    .filter(model => model.provider === 'litellm' && model.api !== 'pi-virtual')
+    .filter(model => model.provider === sourceProvider && model.api !== 'pi-virtual')
     .flatMap(model => {
-      const match = model.id.match(pattern)
-      return match ? [{ model, version: match[1].split('.').map(Number) }] : []
+      const match = model.id.match(regex)
+      return match ? [{ model, version: match[1].split(/[.-]/).map(Number) }] : []
     })
   candidates.sort((a, b) => {
     const length = Math.max(a.version.length, b.version.length)
@@ -47,17 +64,19 @@ function latestModel(registry, family) {
       const diff = (a.version[index] ?? 0) - (b.version[index] ?? 0)
       if (diff !== 0) return diff
     }
-    return 0
+    return a.model.id.localeCompare(b.model.id)
   })
-  const latest = candidates.at(-1)?.model
-  if (!latest) throw new MissingFamilyModelError(family)
-  return latest
+  const latest = candidates.at(-1)
+  if (!latest) throw new MissingFamilyModelError(sourceProvider, family)
+  return { model: latest.model, version: latest.version.join('.') }
 }
 
-function versionedFamily(snapshot, family) {
-  const model = snapshot.get(family)
-  return model ? family + ' ' + model.id.match(modelPattern(family))[1] : family
+function versionedFamily(snapshot, sourceProvider, family) {
+  const entry = snapshot.get(snapshotKey(sourceProvider, family))
+  return entry ? family + ' ' + entry.version : family
 }
+
+const shortModelLabel = key => key.split('/').filter(Boolean).at(-1) ?? key
 
 function parseAttemptLimit(value) {
   const normalized = value.trim().toLowerCase()
@@ -69,7 +88,7 @@ function parseAttemptLimit(value) {
 
 function latestBranchState(ctx) {
   return ctx.sessionManager.getBranch().findLast(
-    item => item.type === 'custom' && item.customType === 'pi.virtual-model-state' && item.data?.provider === 'orchestrator',
+    item => item.type === 'custom' && item.customType === 'pi.virtual-model-state' && isOrchestratorProvider(item.data?.provider),
   )
 }
 
@@ -86,7 +105,7 @@ function latestAssistant(ctx) {
 function hasUnprocessedRound(ctx) {
   const branch = ctx.sessionManager.getBranch()
   const stateIndex = branch.findLastIndex(
-    item => item.type === 'custom' && item.customType === 'pi.virtual-model-state' && item.data?.provider === 'orchestrator',
+    item => item.type === 'custom' && item.customType === 'pi.virtual-model-state' && isOrchestratorProvider(item.data?.provider),
   )
   const assistantIndex = branch.findLastIndex(item => item.type === 'message' && item.message?.role === 'assistant')
   return assistantIndex > stateIndex
@@ -222,36 +241,47 @@ export default function orchestrator(pi) {
     }
   })
 
-  const resolveModels = registry => {
+  const resolveModels = (registry, sourceProviders) => {
     const snapshot = new Map()
-    for (const family of new Set(pairs.flat())) {
-      try {
-        snapshot.set(family, latestModel(registry, family))
-      } catch (error) {
-        if (!(error instanceof MissingFamilyModelError) || error.family !== family) throw error
+    for (const group of presetGroups) {
+      if (sourceProviders && !sourceProviders.has(group.sourceProvider)) continue
+      for (const family of new Set(group.pairs.flat())) {
+        const key = snapshotKey(group.sourceProvider, family)
+        if (snapshot.has(key)) continue
+        try {
+          snapshot.set(key, latestModel(registry, group.sourceProvider, family, group.pattern))
+        } catch (error) {
+          if (!(error instanceof MissingFamilyModelError) || error.sourceProvider !== group.sourceProvider || error.family !== family) throw error
+        }
       }
     }
     return snapshot
   }
 
   function registerPairs(definitions) {
-    for (const { id, planner, executor, name } of definitions) {
-      const plannerLabel = name ? planner : versionedFamily(modelSnapshot, planner)
-      const executorLabel = name ? executor : versionedFamily(modelSnapshot, executor)
+    for (const { virtualProvider = 'orchestrator', sourceProvider = 'litellm', id, planner, executor, name } of definitions) {
+      const plannerLabel = name ? shortModelLabel(planner) : versionedFamily(modelSnapshot, sourceProvider, planner)
+      const executorLabel = name ? shortModelLabel(executor) : versionedFamily(modelSnapshot, sourceProvider, executor)
+      const pairLabel = plannerLabel + ' → ' + executorLabel
+      const sameModel = !name && planner === executor
       pi.registerVirtualModel({
-        provider: 'orchestrator',
+        provider: virtualProvider,
         id,
-        name: (name ?? 'Orchestrator') + ' (' + plannerLabel + ' → ' + executorLabel + ')',
-        thinkingLevels: id === 'astra-astra' ? [...astraPresets.keys()] : ['low', 'medium', 'high', 'xhigh', 'max'],
+        name: name ? `${name} (${pairLabel})` : pairLabel,
+        thinkingLevels: sameModel ? [...sameModelPresets.keys()] : ['low', 'medium', 'high', 'xhigh', 'max'],
         route(request, ctx) {
           const models = name ? directModels(ctx) : modelSnapshot
           const resolveModel = family => {
-            const model = models.get(family)
-            if (!model && name) throw new Error('Model unavailable: ' + family + '. Update it with /orchestrator-pairs.')
-            if (!model) throw new Error('No stable LiteLLM model found for family ' + family)
-            return model
+            if (name) {
+              const model = models.get(family)
+              if (!model) throw new Error('Model unavailable: ' + family + '. Update it with /orchestrator-pairs.')
+              return model
+            }
+            const entry = models.get(snapshotKey(sourceProvider, family))
+            if (!entry) throw new Error(`No stable ${sourceProvider} model found for family ${family}`)
+            return entry.model
           }
-          const efforts = roleEfforts(id, request.thinkingLevel)
+          const efforts = roleEfforts(planner, executor, name, request.thinkingLevel)
           if (request.reason === 'direct') {
             return {
               model: resolveModel(planner),
@@ -288,7 +318,8 @@ export default function orchestrator(pi) {
           const family = state.phase === 'execute' ? executor : planner
           const model = resolveModel(family)
           if (handoffAccepted) stats.handoff()
-          stats.route(id + '/' + request.thinkingLevel, state.phase, newRequest)
+          const statsKey = (virtualProvider === 'orchestrator' ? id : `${virtualProvider}/${id}`) + '/' + request.thinkingLevel
+          stats.route(statsKey, state.phase, newRequest)
           const thinkingLevel = efforts ? (state.phase === 'execute' ? efforts.executor : efforts.planner) : request.thinkingLevel
           return { model, thinkingLevel, state }
         },
@@ -296,14 +327,25 @@ export default function orchestrator(pi) {
     }
   }
 
-  const registerModels = snapshot => {
+  const syncBuiltInModels = (snapshot, prune) => {
     modelSnapshot = snapshot
-    registerPairs(pairs.map(pair => ({ id: pairId(pair), planner: pair[0], executor: pair[1] })))
+    for (const { virtualProvider, sourceProvider, pairs } of presetGroups) {
+      for (const pair of pairs) {
+        const id = pairId(pair)
+        const [planner, executor] = pair
+        if (!prune || (snapshot.has(snapshotKey(sourceProvider, planner)) && snapshot.has(snapshotKey(sourceProvider, executor)))) {
+          registerPairs([{ virtualProvider, sourceProvider, id, planner, executor }])
+        } else {
+          pi.unregisterVirtualModel(virtualProvider, id)
+        }
+      }
+    }
   }
 
-  registerModels(modelSnapshot)
-  registerCustomPairs(pi, pairs.map(pairId), pair => registerPairs([pair]))
-  pi.on('session_start', (_event, ctx) => registerModels(resolveModels(ctx.modelRegistry)))
+  const reservedIds = [...new Set([...gptPairs, ...anthropicPairs].map(pairId))]
+  syncBuiltInModels(modelSnapshot, false)
+  registerCustomPairs(pi, reservedIds, pair => registerPairs([pair]))
+  pi.on('session_start', (_event, ctx) => syncBuiltInModels(resolveModels(ctx.modelRegistry), true))
 
   pi.registerCommand('orchestrator-stats', {
     description: 'Show last request and session totals by pair and preset. Optional argument: json',
@@ -330,18 +372,48 @@ export default function orchestrator(pi) {
     },
   })
 
+  const sourceProviders = [...new Set(presetGroups.map(group => group.sourceProvider))]
+  const formatSnapshotSummary = snapshot => {
+    const byProvider = new Map()
+    for (const [key, entry] of snapshot) {
+      const sep = key.indexOf(':')
+      const provider = key.slice(0, sep)
+      const family = key.slice(sep + 1)
+      let items = byProvider.get(provider)
+      if (!items) {
+        items = []
+        byProvider.set(provider, items)
+      }
+      items.push(`${family} ${entry.version}`)
+    }
+    if (byProvider.size <= 1) return [...byProvider.values()].flat().join(', ')
+    return [...byProvider].map(([provider, items]) => `${provider} (${items.join(', ')})`).join('; ')
+  }
+
   pi.registerCommand('orchestrator-refresh', {
-    description: 'Refresh orchestrator model versions from LiteLLM',
+    description: 'Refresh orchestrator model versions from configured providers',
     async handler(_args, ctx) {
-      const result = await ctx.modelRegistry.refresh({ providers: ['litellm'], force: true })
-      const error = result.errors.get('litellm')
-      if (result.aborted || error) {
+      const previousSnapshot = modelSnapshot
+      const result = await ctx.modelRegistry.refresh({ providers: sourceProviders, force: true })
+      if (result.aborted) {
         ctx.ui.notify('Orchestrator refresh failed; keeping the current model versions.', 'error')
         return
       }
-      registerModels(resolveModels(ctx.modelRegistry))
-      const versions = [...modelSnapshot].map(([family, model]) => family + ' ' + model.id.match(modelPattern(family))[1]).join(', ')
-      ctx.ui.notify('Orchestrator models refreshed: ' + versions, 'info')
+      const previousProviders = new Set([...previousSnapshot.keys()].map(key => key.split(':', 1)[0]))
+      const failedProviders = new Set([...result.errors.keys()])
+      const refreshedProviders = new Set(sourceProviders.filter(provider => !failedProviders.has(provider)))
+      const nextSnapshot = resolveModels(ctx.modelRegistry, refreshedProviders)
+      for (const [key, value] of previousSnapshot) {
+        const provider = key.split(':', 1)[0]
+        if (failedProviders.has(provider)) nextSnapshot.set(key, value)
+      }
+      if (failedProviders.size > 0 && (nextSnapshot.size === 0 || (previousProviders.size > 0 && [...previousProviders].every(provider => failedProviders.has(provider))))) {
+        ctx.ui.notify('Orchestrator refresh failed; keeping the current model versions.', 'error')
+        return
+      }
+      syncBuiltInModels(nextSnapshot, true)
+      const versions = formatSnapshotSummary(nextSnapshot)
+      ctx.ui.notify(versions ? 'Orchestrator models refreshed: ' + versions : 'Orchestrator models refreshed: none available.', 'info')
     },
   })
 }
