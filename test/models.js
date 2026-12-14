@@ -38,10 +38,10 @@ export default function fakeModels(pi) {
     'gpt-6.2-sol', 'gpt-6.10-sol', 'gpt-7.0-sol-experimental',
     'gpt-6-luna', 'gpt-7-luna-preview',
   ]
-  const registerProvider = () => pi.registerProvider('litellm', {
+  const registerProvider = (provider = 'litellm') => pi.registerProvider(provider, {
     baseUrl: 'https://unused.invalid',
     apiKey: 'fixture',
-    api: 'scripted',
+    api: 'scripted-' + provider,
     models: modelIds.map(id => ({
       id: 'chatgpt/' + id, name: id, reasoning: true,
       thinkingLevelMap: { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' }, input: ['text'],
@@ -94,6 +94,7 @@ export default function fakeModels(pi) {
   })
 
   registerProvider()
+  if (process.env.EXTRA_PROVIDER) registerProvider('other')
   pi.registerCommand('test-enable-acp', {
     async handler() { pi.registerCommand('acp', { async handler() {} }) },
   })

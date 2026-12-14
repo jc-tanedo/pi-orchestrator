@@ -6,8 +6,8 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 
-function session(t, script = [], mode = 'auto', maxAttempts) {
-  const home = mkdtempSync(join(tmpdir(), 'orchestrator-test-'))
+function session(t, script = [], mode = 'auto', maxAttempts, options = {}) {
+  const home = options.home ?? mkdtempSync(join(tmpdir(), 'orchestrator-test-'))
   if (script.some(action => action?.args?.path === 'large.txt')) writeFileSync(join(home, 'large.txt'), 'start' + 'x'.repeat(16000) + 'end')
   if (script.some(action => action?.args?.command === 'node --test')) {
     writeFileSync(join(home, 'sample.js'), 'export const value = 1\n')
@@ -18,7 +18,7 @@ function session(t, script = [], mode = 'auto', maxAttempts) {
   writeFileSync(modeFile, JSON.stringify({ mode }))
   const child = spawn('pi', ['--mode', 'rpc', '--no-session', '--tools', '+codemode', '-ne', '-e', 'builtin:codemode', '-e', resolve('index.js'), '-e', resolve('test/models.js')], {
     cwd: home, timeout: 20000, stdio: ['pipe', 'pipe', 'inherit'],
-    env: { SCRIPT: JSON.stringify(script), PATH: process.env.PATH, HOME: home, PI_CODING_AGENT_DIR: join(home, 'agent'), PI_ORCHESTRATOR_MODE_FILE: modeFile, PI_SKIP_VERSION_CHECK: '1', ...(maxAttempts === undefined ? {} : { PI_ORCHESTRATOR_MAX_ATTEMPTS: String(maxAttempts) }) },
+    env: { EXTRA_PROVIDER: options.extra ? '1' : '', SCRIPT: JSON.stringify(script), PATH: process.env.PATH, HOME: home, PI_CODING_AGENT_DIR: join(home, 'agent'), PI_ORCHESTRATOR_MODE_FILE: modeFile, PI_SKIP_VERSION_CHECK: '1', ...(maxAttempts === undefined ? {} : { PI_ORCHESTRATOR_MAX_ATTEMPTS: String(maxAttempts) }) },
   })
   t.after(() => child.stdin.end())
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
@@ -30,7 +30,14 @@ function session(t, script = [], mode = 'auto', maxAttempts) {
       const line = await lines.next()
       assert(!line.done, 'Pi exited before replying to ' + type)
       const event = JSON.parse(line.value)
-      if (event.type === 'extension_ui_request' && event.method === 'notify') notifications.push(event.message)
+      if (event.type === 'extension_ui_request' && event.method === 'notify') {
+        notifications.push(event.message)
+        options.notify?.(event.message)
+      }
+      if (event.type === 'extension_ui_request' && ['select', 'input', 'confirm'].includes(event.method)) {
+        const value = options.dialog(event)
+        child.stdin.write(JSON.stringify({ type: 'extension_ui_response', id: event.id, value, confirmed: value === true, cancelled: value == null }) + '\n')
+      }
       if (event.type === 'message_end') messages.push(event.message)
       if (type === 'prompt') {
         if (event.type === 'agent_settled') return messages.splice(0)
@@ -47,6 +54,44 @@ function session(t, script = [], mode = 'auto', maxAttempts) {
     }
   }
 }
+
+test('a routine inspection error does not require executor handoff for a later small edit', async t => {
+  const rpc = session(t, [
+    { name: 'bash', args: { command: 'cat missing-routine-inspection.txt' } },
+    { name: 'write', args: { path: 'note.txt', content: 'small direct edit' } },
+  ])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const messages = await rpc('prompt', { message: 'Make a tiny note after checking the status.' })
+  const write = messages.find(m => m.toolName === 'write')
+  assert.equal(write?.isError, false, write?.content[0]?.text)
+  assert(!messages.some(m => m.provider === 'litellm' && m.model.endsWith('-luna')))
+})
+
+test('approval preserves feature complexity and routes implementation through executor and reviewer', async t => {
+  const blockedWrite = { name: 'write', args: { path: 'planner.txt', content: 'planner must delegate' } }
+  const plan = { name: 'orchestrator_handoff', args: { report: 'Implement the approved feature with tests and report verification.' } }
+  const implementation = { name: 'write', args: { path: 'feature.txt', content: 'implemented by executor' } }
+  const complete = { name: 'orchestrator_handoff', args: { report: 'Implemented and verified.', complete: true,
+    evidence: { changes: ['feature.txt', 'test'], acceptanceCriteria: ['feature works'], verification: ['tests passed'], unverified: [], risks: [], blockers: [], routine: false } } }
+  const rpc = session(t, [
+    { answer: 'I propose implementing this feature with tests. Shall I proceed?' },
+    blockedWrite, plan, implementation, complete,
+  ])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  await rpc('prompt', { message: 'Can you add a feature to support custom workflows?' })
+  const messages = await rpc('prompt', { message: "That works, let's do it" })
+  const writeResults = messages.filter(m => m.toolName === 'write')
+  assert.equal(writeResults.length, 2)
+  assert.equal(writeResults[0].isError, true, 'planner must not implement the substantial task')
+  assert.match(writeResults[0].content[0].text, /executor|write not found/i)
+  assert.equal(writeResults[1].isError, false, 'executor must implement the task')
+  const firstBlockedWrite = messages.indexOf(writeResults[0])
+  const nextPlannerReply = messages.slice(firstBlockedWrite + 1).find(message => message.role === 'assistant')
+  assert.equal(JSON.parse(nextPlannerReply.content[0].text).effort, 'medium', 'policy denials must not raise reasoning effort')
+  const calls = messages.filter(m => m.role === 'assistant')
+  assert(calls.some(m => m.provider === 'litellm' && m.model.endsWith('-luna')), 'executor must implement')
+  assert(calls.at(-1).provider === 'litellm' && calls.at(-1).model.endsWith('-astra'), 'planner must independently review')
+})
 
 test('Paseo can list and select all four orchestrators via Pi RPC', async t => {
   const rpc = session(t)
@@ -71,6 +116,63 @@ test('Paseo can list and select all four orchestrators via Pi RPC', async t => {
     assert.deepEqual(levels, modelId === 'astra-astra' ? ['low', 'medium', 'high'] : ['low', 'medium', 'high', 'xhigh', 'max'])
   }
   assert.deepEqual(await rpc('prompt', { message: '/orchestrator-refresh' }), { handled: true })
+})
+
+const customPlanner = 'other/chatgpt/gpt-6.3-astra'
+const customExecutor = 'litellm/chatgpt/gpt-6-luna'
+
+test('custom pair selects physical models across providers and routes after restart', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'pair-test-'))
+  const answers = [customPlanner, customExecutor, 'My Team']
+  const rpc = session(t, [], 'auto', undefined, { home, extra: true, dialog(event) {
+    if (event.method === 'select') {
+      assert(!event.options.some(id => id.startsWith('orchestrator/')))
+      assert(event.options.includes(answers[0]))
+    }
+    return answers.shift()
+  } })
+  assert((await rpc('get_commands')).commands.some(c => c.name === 'orchestrator-create'))
+  await rpc('prompt', { message: '/orchestrator-create' })
+  const pair = (await rpc('get_available_models')).models.find(m => m.provider === 'orchestrator' && m.id === 'my-team')
+  assert.match(pair?.name, /My Team/)
+  const again = session(t, [handoff], 'auto', undefined, { home, extra: true })
+  await again('set_model', { provider: 'orchestrator', modelId: pair.id })
+  const messages = await again('prompt', { message: 'Test task' })
+  assert.deepEqual(messages.filter(m => m.role === 'assistant').map(m => m.provider + '/' + m.model),
+    [customPlanner, customExecutor, customPlanner])
+})
+
+test('custom pair management identifies unavailable models and repairs a pair with the same model in both roles', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'pair-test-'))
+  const answers = [customPlanner, customExecutor, 'Team']
+  const rpc = session(t, [], 'auto', undefined, { home, extra: true, dialog: () => answers.shift() })
+  await rpc('prompt', { message: '/orchestrator-create' })
+  const updated = [customExecutor, customExecutor, true]
+  const repair = session(t, [], 'auto', undefined, { home, dialog(event) {
+    if (event.options?.[0]?.includes('Team')) {
+      assert.match(event.options[0], /unavailable/i)
+      return event.options[0]
+    }
+    return updated.shift()
+  } })
+  assert((await repair('get_commands')).commands.some(c => c.name === 'orchestrator-pairs'))
+  await repair('prompt', { message: '/orchestrator-pairs' })
+  const again = session(t, [handoff], 'auto', undefined, { home })
+  await again('set_model', { provider: 'orchestrator', modelId: 'team' })
+  const messages = await again('prompt', { message: 'Test task' })
+  assert.deepEqual(messages.filter(m => m.role === 'assistant').map(m => m.provider + '/' + m.model),
+    Array(3).fill(customExecutor))
+})
+
+test('custom pair creation rejects collisions and unavailable models; cancellation has no effect', async t => {
+  const notices = []
+  const answers = [customExecutor, customExecutor, 'Astra Luna', customExecutor, customExecutor, 'Team',
+    customExecutor, customExecutor, 'TEAM', customPlanner, customExecutor, 'Missing', null]
+  const rpc = session(t, [], 'auto', undefined, { dialog: () => answers.shift(), notify: msg => notices.push(msg) })
+  for (let i = 0; i < 5; i++) await rpc('prompt', { message: '/orchestrator-create' })
+  assert.equal(notices.filter(msg => msg.includes('already in use')).length, 2)
+  assert(notices.some(msg => msg.includes('unavailable')))
+  assert.equal((await rpc('get_available_models')).models.filter(m => m.provider === 'orchestrator').length, 5)
 })
 
 async function run(t, modelId, script, effort = 'high', mode = 'auto') {

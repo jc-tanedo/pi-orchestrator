@@ -7,11 +7,12 @@ import { CURSOR_MARKER, matchesKey, renderFakeCursor, truncateToWidth, visibleWi
 import { readFile, writeFile } from 'node:fs/promises'
 import { Type } from 'typebox'
 import { createVerification } from './verification.js'
+import { directModels, registerCustomPairs } from './custom-pairs.js'
 import { createStats } from './stats.js'
 import { runParallelTasks, maxWorkers } from './parallel.js'
 import { acceptSuggestion, canAcceptSuggestion, editorFactoryNeedsWrapping, extractFollowupSource, insertGhostText, isSuccessfulFinalTurn, isSuggestionGenerationCurrent, normalizeSuggestion, proxyEditorComponent, suggestionModels } from './followup.js'
 
-const initial = { executing: false, attempts: 0, failures: 0, recoveryEffort: 0, mode: 'auto' }
+const initial = { executing: false, requiresExecutor: false, attempts: 0, failures: 0, recoveryEffort: 0, mode: 'auto' }
 const modes = ['auto', 'sequential', 'parallel']
 const handoff = 'orchestrator_handoff'
 const parallelTool = 'orchestrator_parallel'
@@ -194,9 +195,20 @@ function startRequest(messages, mode, canRunTests) {
   const text = currentQuestion(raw)
   const command = canRunTests && raw.match(/^(?:please )?run (npm test|node --test)[.!]?$/i)?.[1]?.toLowerCase()
   if (command) return { ...initial, mode, executing: true, fastPath: true, command }
-  const complex = /\b(architect\w*|design|migrat\w*|security|auth\w*|production|destructive|refactor\w*|multi[- ]file|feature|review)\b/i.test(text)
+  const complexRequest = value => /\b(architect\w*|design|migrat\w*|security|auth\w*|production|destructive|refactor\w*|multi[- ]file|feature|review)\b/i.test(value)
+  const approval = /^(?:(?:that|it) works|sounds good|yes|yep|approved|go ahead|please proceed|let['’]s do it)\b/i.test(text.trim())
+  const priorUsers = messages.filter(message => message.role === 'user')
+  const priorContent = priorUsers.at(-2)?.content
+  const priorTask = currentQuestion(Array.isArray(priorContent)
+    ? priorContent.filter(item => item.type === 'text').map(item => item.text).join('\n')
+    : priorContent ?? '')
+  const approvedComplex = approval && complexRequest(priorTask)
+  const complex = complexRequest(text) || approvedComplex
+  const substantialImplementation = value => complexRequest(value)
+    && /\b(add|build|create|implement|write|edit|change|modify|update|fix|refactor|migrat\w*)\b/i.test(value)
+  const requiresExecutor = substantialImplementation(text) || approval && substantialImplementation(priorTask)
   const simple = /^(?:please )?(?:hi|hello|thanks|(?:show |check |what is (?:the )?)?(?:git status|current (?:branch|directory)|working directory))[?.!]?$/i.test(text.trim())
-  return { ...initial, mode, simple, careful: complex || text.length > 1200 }
+  return { ...initial, mode, simple, careful: complex || text.length > 1200, requiresExecutor }
 }
 
 function adaptiveEffort(ceiling, request, state, results) {
@@ -275,7 +287,7 @@ or bypass restrictions through another tool. Delegate changes via orchestrator_h
 Group related checks automatically when available. Use ctx_batch_execute only for up to five simple, independently read-only Bash inspections with labels and up to five focused queries scoped to this batch. Use a timeout of at most 60000 ms and concurrency up to five, and never use ctx_execute for arbitrary work. Otherwise use enabled read-only tools for small inspections.
 Only dispatch read-only workers.`
 
-function rolePrompt({ executing, reviewing, answered, mode, fastPath, checked, careful, command }) {
+function rolePrompt({ executing, reviewing, answered, mode, fastPath, checked, careful, requiresExecutor, command }) {
   if (command) return `Run only the explicitly requested test command ${command} once with Bash.
 Respect project and user restrictions. Hand off blockers. Report the actual result directly without editing anything.`
   const investigation = careful
@@ -301,7 +313,9 @@ ${answered
   ? 'The previous response was already visible. Report only corrections or missing results. If complete and accurate, confirm briefly without repeating it.'
   : 'Give one concise final answer with results, verification and limitations. Skip routine review announcements.'}`
       : `You are the planner. Answer questions directly. ${investigation}
-You can use all tools exposed by the host, within the user's permissions and authorization. Small, safe tasks may be completed directly. For substantial work, use orchestrator_handoff to delegate a scoped plan to the executor. Resolve material ambiguity or missing authorization with the user.
+${requiresExecutor
+  ? 'This request requires substantial implementation. Do not modify files or run mutative tools; investigate with read-only tools, then hand off the approved scope. The executor must implement it and an independent review must follow.'
+  : 'You can use all tools exposed by the host, within the user\'s permissions and authorization. Small, safe tasks may be completed directly. For substantial work, use orchestrator_handoff to delegate a scoped plan to the executor.'} Resolve material ambiguity or missing authorization with the user.
 Include design decisions, acceptance criteria and risks when useful. Put settled choices in decisions and outstanding questions in openDecisions. Omit uncertainty when there is none. Report high risk explicitly. Set fastPath=true only for explicitly authorized, low-risk routine work with a simple check. Require review for features, uncertain, sensitive or destructive work, and when the user requests it.
 On a blocker, revise only the affected steps or ask for the missing decision.`
   const workers = mode === 'sequential' ? 'Do not dispatch workers.'
@@ -391,7 +405,8 @@ export default function orchestrator(pi) {
   let recovery = recoveryState()
   let current = initial
   let modelSnapshot = new Map()
-  let selectedPair = pairs[0]
+  let selectedPairId
+  let selectedExecutor
   const failedCalls = new Set()
   const deniedCalls = new Set()
   const policyDenials = new Set()
@@ -510,6 +525,7 @@ export default function orchestrator(pi) {
       if (tasks.length > maxWorkers) return { content: [{ type: 'text', text: 'Parallel task limit is a maximum of ' + maxWorkers }], details: { isError: true } }
       if (current.mode === 'sequential') return { content: [{ type: 'text', text: 'Parallel workers are disabled in Sequential mode.' }], details: { isError: true } }
       if (current.reviewing && tasks.some(task => !task.readOnly)) return { content: [{ type: 'text', text: 'The reviewer may dispatch read-only parallel tasks only.' }], details: { isError: true } }
+      if (current.requiresExecutor && !current.executing && tasks.some(task => !task.readOnly)) return { content: [{ type: 'text', text: 'The planner may dispatch read-only investigation only; implementation belongs to the executor.' }], details: { isError: true } }
       const writers = tasks.filter(task => !task.readOnly)
       if (writers.length > 1) {
         const paths = writers.flatMap(task => task.files ?? []).map(path => resolve(ctx.cwd, path))
@@ -517,7 +533,7 @@ export default function orchestrator(pi) {
           return { content: [{ type: 'text', text: 'Assign disjoint files to each editing task or execute sequentially.' }], details: { isError: true } }
         }
       }
-      const executor = modelSnapshot.get(selectedPair[1])
+      const executor = selectedExecutor
       if (!executor) return { content: [{ type: 'text', text: 'No pinned executor model is available.' }], details: { isError: true } }
       try {
         const results = await runParallelTasks(tasks, async (task, abortSignal) => {
@@ -537,7 +553,7 @@ export default function orchestrator(pi) {
             sessionId: randomUUID(),
             initialState: {
               model: executor,
-              thinkingLevel: roleEfforts(pairId(selectedPair), ctx.thinkingLevel)?.executor ?? ctx.thinkingLevel,
+              thinkingLevel: roleEfforts(selectedPairId, ctx.thinkingLevel)?.executor ?? ctx.thinkingLevel,
               systemPrompt: task.readOnly
                 ? 'Inspect only the assigned scope. Return concise findings with evidence. On a blocker, stop immediately and report the blocked step, evidence, changes made, and decision needed. Do not retry, make fixes, work around it, or roll back. Do not delegate.'
                 : `Stay within the assignment. ${implementationRules}
@@ -654,8 +670,11 @@ blockers and evidence to the caller. Do not delegate.`,
     const head = getCurrentSystemMessage(event.messages)
     if (!head) return
     const sections = head.sections ??= {}
-    if (current.reviewing || current.command) {
-      const visible = current.command ? new Set(['bash', handoff]) : new Set(inspectionTools)
+    const carefulInspection = current.requiresExecutor && !current.executing && !current.reviewing
+    if (current.reviewing || current.command || carefulInspection) {
+      const visible = current.command ? new Set(['bash', handoff])
+        : carefulInspection ? new Set([...inspectionTools].filter(name => name !== 'codemode'))
+          : new Set(inspectionTools)
       head.toolsAdded = head.toolsAdded?.filter(tool => visible.has(tool.name))
       if (sections.tools) {
         sections.tools = sections.tools.split('\n').filter(line => {
@@ -713,8 +732,18 @@ blockers and evidence to the caller. Do not delegate.`,
     const safeBash = event.toolName === 'bash' && readOnlyBash(event.input.command)
     const safeBatch = event.toolName === 'ctx_batch_execute' && readOnlyBatchExecution(event.input)
     if (safeBash || safeBatch) readOnlyCalls.add(event.toolCallId)
+    const carefulPlanner = current.requiresExecutor && !current.executing && !current.reviewing
     if (current.reviewing && !inspectionTools.has(event.toolName)) {
       return block('The reviewer may only use read-only inspection tools.')
+    }
+    if (carefulPlanner && (!inspectionTools.has(event.toolName) || event.toolName === 'codemode')) {
+      return block('This substantial task must be implemented by the executor. Inspect if needed, then call orchestrator_handoff with the approved scope.')
+    }
+    if (carefulPlanner && event.toolName === 'bash' && !safeBash) {
+      return block('The planner may only use read-only Bash inspections before executor handoff.')
+    }
+    if (carefulPlanner && event.toolName === 'ctx_batch_execute' && !safeBatch) {
+      return block('The planner may only batch approved read-only inspections before executor handoff.')
     }
     if (current.reviewing && event.toolName === 'bash' && !safeBash) {
       return block('Bash is read-only inspection on this route. Use one approved inspection command; do not chain commands or change Git state.')
@@ -813,15 +842,17 @@ blockers and evidence to the caller. Do not delegate.`,
 
   const registerModels = snapshot => {
     modelSnapshot = snapshot
-    for (const pair of pairs) {
-      const [planner, executor] = pair
-      const id = pairId(pair)
-      const plannerLabel = versionedFamily(snapshot, planner)
-      const executorLabel = versionedFamily(snapshot, executor)
+    registerPairs(pairs.map(pair => ({ id: pairId(pair), planner: pair[0], executor: pair[1] })))
+  }
+
+  function registerPairs(definitions) {
+    for (const { id, planner, executor, name } of definitions) {
+      const plannerLabel = name ? planner : versionedFamily(modelSnapshot, planner)
+      const executorLabel = name ? executor : versionedFamily(modelSnapshot, executor)
       pi.registerVirtualModel({
         provider: 'orchestrator',
         id,
-        name: 'Orchestrator (' + plannerLabel + ' → ' + executorLabel + ')',
+        name: (name ?? 'Orchestrator') + ' (' + plannerLabel + ' → ' + executorLabel + ')',
         thinkingLevels: id === 'astra-astra' ? [...astraPresets.keys()] : ['low', 'medium', 'high', 'xhigh', 'max'],
         route(request, ctx) {
           // Pi restores state per pair. A live continuation belongs to the current request,
@@ -913,9 +944,11 @@ blockers and evidence to the caller. Do not delegate.`,
               }
             }
           }
+          const models = name ? directModels(ctx) : modelSnapshot
           if (request.reason !== 'direct') {
             requestActive = true
-            selectedPair = [planner, executor]
+            selectedPairId = id
+            selectedExecutor = models.get(executor)
             current = state
             stats.route(id + '/' + request.thinkingLevel, state.executing ? 'execution' : state.reviewing ? 'review' : 'planning', request.reason === 'user')
           }
@@ -929,7 +962,8 @@ blockers and evidence to the caller. Do not delegate.`,
             readOnlyCalls.clear()
           }
           const family = state.executing ? executor : planner
-          const model = modelSnapshot.get(family)
+          const model = models.get(family)
+          if (!model && name) throw new Error('Model unavailable: ' + family + '. Update it with /orchestrator-pairs.')
           if (!model) throw new Error('No stable LiteLLM model found for family ' + family)
           const efforts = roleEfforts(id, request.thinkingLevel)
           const ceiling = efforts ? (state.executing ? efforts.executor : efforts.planner) : request.thinkingLevel
@@ -940,6 +974,7 @@ blockers and evidence to the caller. Do not delegate.`,
   }
 
   registerModels(modelSnapshot)
+  registerCustomPairs(pi, pairs.map(pairId), pair => registerPairs([pair]))
   pi.on('session_start', (_event, ctx) => {
     registerModels(resolveModels(ctx.modelRegistry))
     restoreFollowupSettings(ctx)

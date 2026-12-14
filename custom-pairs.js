@@ -1,0 +1,89 @@
+import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
+import { getAgentDir } from '@earendil-works/pi-coding-agent'
+import { suggestionModels } from './followup.js'
+
+const pairId = name => /^[a-z0-9][a-z0-9 _-]{0,63}$/i.test(name) ? name.toLowerCase().replace(/[ _]+/g, '-') : undefined
+
+export function directModels(ctx) {
+  return new Map(suggestionModels(ctx.modelRegistry.getAvailable()).map(model => [model.provider + '/' + model.id, model]))
+}
+
+export function registerCustomPairs(pi, reserved, register) {
+  const directory = join(getAgentDir(), 'orchestrator-pairs')
+  const saved = new Map()
+  function publish(pair) {
+    saved.set(pair.id, pair)
+    register(pair)
+  }
+
+  // Register before session_start so Pi can restore a saved virtual selection.
+  let files = []
+  try {
+    files = readdirSync(directory)
+  } catch (error) {
+    if (error.code !== 'ENOENT') console.warn(error.message)
+  }
+  for (const file of files.filter(file => file.endsWith('.json'))) {
+    try {
+      const pair = JSON.parse(readFileSync(join(directory, file), 'utf8'))
+      if (!pair?.id || typeof pair.name !== 'string' || pairId(pair.name) !== pair.id || reserved.includes(pair.id) ||
+          file !== pair.id + '.json' || ![pair.planner, pair.executor].every(key => typeof key === 'string' && key.includes('/'))) {
+        throw new Error('Invalid pair definition')
+      }
+      publish(pair)
+    } catch (error) {
+      console.warn(`Cannot load orchestrator pair ${file}: ${error.message}`)
+    }
+  }
+
+  async function configure(ctx, existing) {
+    const available = directModels(ctx)
+    const choices = [...available.keys()].sort()
+    if (!choices.length) return ctx.ui.notify('No direct models are available.', 'error')
+    const planner = await ctx.ui.select('Planner and reviewer', choices)
+    if (!planner) return
+    const executor = await ctx.ui.select('Executor and workers', choices)
+    if (!executor) return
+    const name = existing?.name ?? (await ctx.ui.input('Pair name', 'My Team'))?.trim()
+    if (name === undefined) return
+    const id = pairId(name)
+    if (!id) return ctx.ui.notify('Use 1-64 letters, digits, spaces, underscores or hyphens, starting with a letter or digit.', 'error')
+    if (!existing && (reserved.includes(id) || saved.has(id))) return ctx.ui.notify('Pair name already in use: ' + id, 'error')
+    if (existing && !await ctx.ui.confirm('Update ' + name + '?', planner + ' -> ' + executor)) return
+    const models = directModels(ctx)
+    if (!models.has(planner) || !models.has(executor)) return ctx.ui.notify('Selected model unavailable.', 'error')
+    const pair = { id, name, planner, executor }
+    const path = join(directory, id + '.json')
+    try {
+      mkdirSync(directory, { recursive: true, mode: 0o700 })
+      const target = existing ? path + '.' + randomUUID() : path
+      writeFileSync(target, JSON.stringify(pair, null, 2), { flag: 'wx', mode: 0o600 })
+      if (existing) renameSync(target, path)
+    } catch (error) {
+      return ctx.ui.notify('Cannot save pair: ' + error.message, 'error')
+    }
+    publish(pair)
+    ctx.ui.notify('Saved orchestrator/' + id + '. Select it with /model.', 'info')
+  }
+
+  pi.registerCommand('orchestrator-create', {
+    description: 'Create a named planner and executor pair',
+    handler: (_args, ctx) => configure(ctx),
+  })
+  pi.registerCommand('orchestrator-pairs', {
+    description: 'List and edit custom planner and executor pairs',
+    async handler(_args, ctx) {
+      if (!saved.size) return ctx.ui.notify('No custom pairs. Use /orchestrator-create.', 'info')
+      const models = directModels(ctx)
+      const label = key => models.has(key) ? key : key + ' (unavailable)'
+      const entries = new Map()
+      for (const pair of saved.values()) {
+        entries.set(pair.name + ': ' + label(pair.planner) + ' -> ' + label(pair.executor), pair)
+      }
+      const choice = await ctx.ui.select('Custom pairs - select to edit', [...entries.keys()])
+      if (entries.has(choice)) await configure(ctx, entries.get(choice))
+    },
+  })
+}

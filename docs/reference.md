@@ -49,7 +49,7 @@ Review starts with acceptance criteria, excerpts from Pi edits, write paths, cha
 <details>
 <summary><strong>Tool access and recovery</strong></summary>
 
-Planners may use any tool enabled by Pi, including `edit`, `write`, Bash, Codemode and Context Mode. The plugin does not impose planner read-only or inspection allowlists. Pi's own tool permissions and the user's authorization still apply. This is not an OS-level sandbox.
+Planners can use tools enabled by Pi, including `edit`, `write`, Bash, Codemode and Context Mode, for routine work. For substantial implementation requests such as feature work, refactors or migrations, the planner is limited to read-only inspection and handoff until the executor takes over; approval-only follow-ups inherit the original request's scope. Pi's own tool permissions and the user's authorization still apply. This is not an OS-level sandbox.
 
 Reviewers are limited to read-only inspection tools and `orchestrator_handoff`; edit and write tools are hidden and blocked. Reviewer Bash is limited to one simple inspection command: `pwd`, `ls`, `find`, `rg`, `grep`, `cat`, `head`, `tail`, `wc`, `file`, `which`, `printf`, `echo`, `node --check`, or read-only Git `status`, `diff`, `log`, `show`, `rev-parse`, `rev-list`, and `ls-files`. Chaining, redirection, substitutions and unapproved options are rejected. Reviewer Context Mode batches allow up to five labeled commands and five batch-scoped queries, with concurrency capped at five, timeouts at 60 seconds and returned text at 16,000 characters. A single RTK prefix is recognized for `ls`, `git` and `rg`. These are plugin checks, not an OS-level security boundary.
 

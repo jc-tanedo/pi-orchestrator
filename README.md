@@ -22,12 +22,12 @@ In [Pi](https://pi.dev/), one model can handle all three steps. With a model pai
 
 ## Quick start
 
-**Before you begin:** Pi 1.10.0 and Node.js 22. Paseo is optional. Configure the `litellm` provider in Pi (see the [Pi provider docs](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/providers.md)) with stable Astra, Sol or Luna models. Model IDs must match `chatgpt/gpt-<numeric-version>-<family>`; for example, `chatgpt/gpt-6.3-astra`. Preview builds and arbitrary aliases are not supported.
+**Before you begin:** Pi 1.10.0 and Node.js 22. Paseo is optional. Custom pairs can use any direct models available in Pi. For the four built-in pairs, configure the `litellm` provider in Pi (see the [Pi provider docs](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/providers.md)) with stable Astra, Sol or Luna models. Model IDs must match `chatgpt/gpt-<numeric-version>-<family>`; for example, `chatgpt/gpt-6.3-astra`. Preview builds and arbitrary aliases are not supported.
 
-1. Confirm Pi can see your LiteLLM models:
+1. Confirm Pi can see your models:
 
    ```sh
-   pi --list-models litellm
+   pi --list-models
    ```
 
 2. Install the extension over HTTPS (no SSH key required):
@@ -39,7 +39,7 @@ In [Pi](https://pi.dev/), one model can handle all three steps. With a model pai
    To pin the current experimental release instead:
 
    ```sh
-   pi install git:github.com/jc-tanedo/pi-orchestrator@v0.2.0-experimental.6
+   pi install git:github.com/jc-tanedo/pi-orchestrator@v0.2.0-experimental.7
    ```
 
 3. Run `/reload`, open `/model`, and choose an `orchestrator` model pair. Start with **Astra / Luna**; if only Astra is available, choose **Astra / Astra**.
@@ -60,7 +60,7 @@ The first model answers questions and decides when to delegate. For a coding tas
 | **Executor** | Makes the planned changes, runs relevant checks, and reports evidence. |
 | **Workers** | Optionally handle independent work in parallel when the task benefits from it. |
 
-A question such as “Where are the order filters defined?” can get a direct answer. For a change, try a concrete request such as:
+Substantial implementation requests go to the executor and receive an independent review; approval-only follow-ups retain the original scope. Routine tasks may stay with the planner. A question such as “Where are the order filters defined?” can get a direct answer. For a change, try a concrete request such as:
 
 > Add a CSV export to the orders page. Keep the current filters and column order, and cover empty results.
 
@@ -73,7 +73,13 @@ A question such as “Where are the order filters defined?” can get a direct a
 | `orchestrator/sol-luna` | Sol | Luna |
 | `orchestrator/astra-sol` | Astra | Sol |
 
-The newest matching stable model version is selected when a session starts. It stays fixed for that session; start a new one or run `/orchestrator-refresh` to pick up a newer catalog version.
+For built-in pairs, the newest matching stable model version is selected when a session starts. It stays fixed for that session; start a new one or run `/orchestrator-refresh` to pick up a newer catalog version.
+
+### Custom pairs
+
+Run `/orchestrator-create`, choose a planner and an executor, then enter a name such as `My Team`. Select `orchestrator/my-team` in `/model`. You can mix providers or choose the same model twice. Both providers may receive conversation context and tool results.
+
+The planner also reviews; the executor runs workers. Both use the selected effort limit, subject to model support. Custom pairs save exact provider/model IDs in `orchestrator-pairs/` under Pi's agent directory, not credentials. They do not track newer versions. Use `/orchestrator-pairs` to list pairs, replace unavailable models, or change assignments. Confirm to save, or cancel to leave the pair unchanged.
 
 <details>
 <summary>Reasoning effort for Astra / Astra</summary>
@@ -96,6 +102,8 @@ Execution mode affects parallel work, not your model pair or reasoning effort.
 
 | Command | Effect |
 | --- | --- |
+| `/orchestrator-create` | Choose two models and name a new pair. |
+| `/orchestrator-pairs` | List and edit saved custom pairs. |
 | `/orchestrator-mode auto` | Let the model decide when parallel work is worthwhile (default). |
 | `/orchestrator-mode sequential` | Keep work in the main conversation without parallel workers. |
 | `/orchestrator-mode parallel` | Prefer up to five workers for independent tasks. |
