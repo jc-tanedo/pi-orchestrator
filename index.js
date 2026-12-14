@@ -9,6 +9,7 @@ import { Type } from 'typebox'
 import { createVerification } from './verification.js'
 import { directModels, registerCustomPairs } from './custom-pairs.js'
 import { createStats } from './stats.js'
+import { classifyFailure, escalates, isTestCommand } from './failure.js'
 import { runParallelTasks, maxWorkers } from './parallel.js'
 import { acceptSuggestion, canAcceptSuggestion, editorFactoryNeedsWrapping, extractFollowupSource, insertGhostText, isSuccessfulFinalTurn, isSuggestionGenerationCurrent, normalizeSuggestion, proxyEditorComponent, suggestionModels } from './followup.js'
 
@@ -410,6 +411,17 @@ export default function orchestrator(pi) {
   const failedCalls = new Set()
   const deniedCalls = new Set()
   const policyDenials = new Set()
+  const externalDenials = new Set()
+  // Pi has no distinct result code for blocked calls. Trust explicit extension events, not tool output.
+  pi.events.on('orchestrator:policy-denial', event => {
+    const id = event?.toolCallId
+    if (!requestActive || typeof id !== 'string' || !id || policyDenials.has(id)) return
+    externalDenials.add(id)
+    policyDenials.add(id)
+    callFingerprints.delete(id)
+    readOnlyCalls.delete(id)
+    stats.blocked()
+  })
   const readOnlyCalls = new Set()
   function deniedInspection(result) {
     if (result.toolCallId && policyDenials.has(result.toolCallId)) return true
@@ -608,6 +620,7 @@ blockers and evidence to the caller. Do not delegate.`,
       report: Type.String({ minLength: 1 }),
       complete: Type.Optional(Type.Boolean()),
       fastPath: Type.Optional(Type.Boolean()),
+      expectRed: Type.Optional(Type.Boolean({ description: 'Planner only: expect an assertion failure on the first test run of a test-first plan.' })),
       evidence: Type.Optional(evidenceSchema),
       risk: Type.Optional(Type.Union([Type.Literal('low'), Type.Literal('high')])),
       decisions: Type.Optional(evidenceList),
@@ -809,7 +822,7 @@ blockers and evidence to the caller. Do not delegate.`,
       }
     }
     if (!current.executing) return
-    const stalled = current.failures === 1 && event.toolResults.some(m => m.isError)
+    const stalled = current.failures === 1 && event.toolResults.some(m => m.isError && !deniedInspection(m))
     if (!stalled && (event.message.stopReason !== 'stop' || event.toolResults.length)) return
     const observed = stalled ? undefined : await verification.review(ctx.cwd)
     if (current.fastPath && current.checked && observed && !observed.stale) {
@@ -864,10 +877,25 @@ blockers and evidence to the caller. Do not delegate.`,
             const last = request.messages.findLastIndex(m => m.role === 'assistant')
             results = request.messages.slice(last + 1).filter(m => m.role === 'toolResult')
             const wasExecuting = state.executing
-            const actualFailures = results.some(executionFailure)
-            const recoveryEffort = actualFailures ? Math.min(2, (state.recoveryEffort ?? 0) + 1)
+            const parts = request.messages[last]?.content ?? []
+            const failureEvents = []
+            let expectRed = state.expectRed
+            for (const result of results) {
+              const args = parts.find(p => p.type === 'toolCall' && p.id === result.toolCallId)?.arguments
+              const command = result.toolName === 'bash' ? args?.command : undefined
+              const expected = expectRed && wasExecuting
+              if (command && isTestCommand(command)) expectRed = false
+              if (!executionFailure(result) && !deniedInspection(result)) continue
+              const kind = externalDenials.has(result.toolCallId) ? 'externalPolicyDenial'
+                : deniedInspection(result) ? 'policyDenial' : classifyFailure(result, command, expected)
+              stats.failure(kind)
+              failureEvents.push({ role: wasExecuting ? 'executor' : state.reviewing ? 'reviewer' : 'planner',
+                tool: result.toolName, kind, escalate: escalates(kind) })
+            }
+            const needsRecovery = failureEvents.some(f => f.escalate)
+            const recoveryEffort = needsRecovery ? Math.min(2, (state.recoveryEffort ?? 0) + 1)
               : results.some(result => !result.isError && !deniedInspection(result)) ? 0 : state.recoveryEffort ?? 0
-            state = { ...state, recoveryEffort }
+            state = { ...state, recoveryEffort, expectRed, failureEvents }
             if (wasExecuting) {
               for (const result of results) {
                 if (result.isError) {
@@ -886,7 +914,7 @@ blockers and evidence to the caller. Do not delegate.`,
             const unsafeResult = results.some(result => result.isError
               && (wasExecuting || state.reviewing || !deniedInspection(result)))
             const fallback = (results.some(m => m.details?.staleChecks) && 'staleChecks')
-              || (actualFailures && 'executionError') || (unsafeResult && 'toolError')
+              || (results.some(executionFailure) && 'executionError') || (unsafeResult && 'toolError')
               || (unsafeFastPathEvidence && 'unsafeEvidence') || (results.some(m => m.toolName === parallelTool) && 'parallel')
             if (fallback) state = { ...state, careful: true, fastPath: false }
             if (wasExecuting && state.fastPath && transfer) stats.rejectFastPath('handoff')
@@ -902,6 +930,7 @@ blockers and evidence to the caller. Do not delegate.`,
               state = {
                 ...state,
                 executing: !state.executing,
+                expectRed: !state.executing && parts.some(p => p.type === 'toolCall' && p.id === transfer.toolCallId && p.arguments.expectRed === true),
                 command: undefined,
                 careful: state.careful || transfer.details?.careful === true,
                 fastPath: !state.careful && transfer.details?.fastPath === true,
@@ -928,7 +957,7 @@ blockers and evidence to the caller. Do not delegate.`,
                   || (state.command && m.toolName === 'bash') || successfulContextExecution(m))
                 state = { ...state, fastPath: safe, checked }
               }
-              const failures = actualFailures ? state.failures + 1 : 0
+              const failures = needsRecovery ? state.failures + 1 : 0
               if (failures >= 2 || request.messages[last]?.stopReason === 'stop') {
                 const answered = request.messages[last]?.content.some(c => c.type === 'text' && c.text.trim())
                 state = { ...state, executing: false, command: undefined, reviewing: failures < 2, answered, failures: 0 }
@@ -959,6 +988,7 @@ blockers and evidence to the caller. Do not delegate.`,
             deniedCalls.clear()
             callFingerprints.clear()
             policyDenials.clear()
+            externalDenials.clear()
             readOnlyCalls.clear()
           }
           const family = state.executing ? executor : planner

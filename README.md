@@ -39,7 +39,7 @@ In [Pi](https://pi.dev/), one model can handle all three steps. With a model pai
    To pin the current experimental release instead:
 
    ```sh
-   pi install git:github.com/jc-tanedo/pi-orchestrator@v0.2.0-experimental.7
+   pi install git:github.com/jc-tanedo/pi-orchestrator@v0.2.0-experimental.8
    ```
 
 3. Run `/reload`, open `/model`, and choose an `orchestrator` model pair. Start with **Astra / Luna**; if only Astra is available, choose **Astra / Astra**.

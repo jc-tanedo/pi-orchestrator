@@ -65,7 +65,7 @@ function script(task, orchestrated) {
   return [...steps, { answer: task.answer ?? 'Done' }]
 }
 
-async function evaluate(task, orchestrated, options) {
+export async function runFixture(task, orchestrated, options, run) {
   const home = mkdtempSync(join(tmpdir(), 'pi-eval-'))
   const workspace = mkdtempSync(join(home, 'repo-'))
   for (const [file, content] of Object.entries(task.files)) writeFileSync(join(workspace, file), content)
@@ -75,17 +75,20 @@ async function evaluate(task, orchestrated, options) {
   const args = ['--mode', 'rpc', '--no-session', '-ne', '-nc', '-ns', '-np', '--no-mcp', '-na',
     '--tools', 'read,edit,write,bash,orchestrator_handoff,orchestrator_parallel', '-e', resolve(import.meta.dirname, 'benchmark-guard.js')]
   const env = { PATH: process.env.PATH, PI_SKIP_VERSION_CHECK: '1', HOME: home }
+  if (options.reliability) env.PI_RELIABILITY_FIXTURE = '1'
   if (options.live) {
     env.HOME = process.env.HOME
+    if (options.providerExtension) args.push('-e', resolve(options.providerExtension))
     if (process.env.PI_CODING_AGENT_DIR) env.PI_CODING_AGENT_DIR = process.env.PI_CODING_AGENT_DIR
   } else {
-    env.SCRIPT = JSON.stringify(script(task, orchestrated))
+    env.SCRIPT = JSON.stringify(options.actions ?? script(task, orchestrated))
     args.push('-e', resolve(import.meta.dirname, 'test/models.js'))
   }
   if (orchestrated) args.push('-e', resolve(import.meta.dirname, 'index.js'))
   const child = spawn('pi', args, { cwd: workspace, env, timeout: 180000, stdio: ['pipe', 'pipe', 'inherit'] })
   const stream = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
   const stats = createStats()
+  const messages = [], routes = [], fixtureDenials = new Set()
   let answer = '', notification, attempts = 0
   const rpc = async (type, params) => {
     child.stdin.write(JSON.stringify({ type, ...params }) + '\n')
@@ -95,8 +98,15 @@ async function evaluate(task, orchestrated, options) {
       const event = JSON.parse(line.value)
       if (event.command === type && !event.success) throw Error(event.error)
       if (event.type === 'extension_ui_request' && event.method === 'notify') notification = event.message
+      if (event.type === 'extension_ui_request' && event.message?.startsWith('fixture-denial:')) {
+        fixtureDenials.add(event.message.slice('fixture-denial:'.length))
+      }
+      if (event.type === 'extension_ui_request' && event.message?.startsWith('fixture-routes:')) {
+        routes.push(...JSON.parse(event.message.slice('fixture-routes:'.length)))
+      }
       if (event.type === 'message_end') {
         const m = event.message
+        messages.push(m)
         stats.message(m)
         if (m.role === 'assistant') {
           if (m.errorMessage) throw Error(m.errorMessage)
@@ -112,12 +122,19 @@ async function evaluate(task, orchestrated, options) {
     const modelId = orchestrated ? options.pair : options.direct
     await rpc('set_model', { provider: orchestrated ? 'orchestrator' : 'litellm', modelId })
     await rpc('set_thinking_level', { level: options.effort })
+    return await run({ rpc, messages, routes, fixtureDenials, workspace, modelId, stats, snapshot: () => ({ answer, notification, attempts }) })
+  } finally { child.stdin.end() }
+}
+
+async function evaluate(task, orchestrated, options) {
+  return runFixture(task, orchestrated, options, async ({ rpc, workspace, modelId, stats, snapshot }) => {
     const start = performance.now()
     stats.route(modelId, 'evaluation', true)
     await rpc('prompt', { message: task.prompt + ' Available files are routes.json and links.json. Only use read, edit, write, git status --short and orchestration tools. Do not edit unrelated data.' })
     const durationMs = Math.round(performance.now() - start)
     stats.finish()
     if (orchestrated) await rpc('prompt', { message: '/orchestrator-stats json' })
+    const { notification, attempts, answer } = snapshot()
     const usage = JSON.parse(orchestrated ? notification : stats.report(true)).last
     const actual = Object.fromEntries(Object.keys(files).map(name => [name, readFileSync(join(workspace, name), 'utf8')]))
     const score = grade(task, actual, answer)
@@ -125,7 +142,7 @@ async function evaluate(task, orchestrated, options) {
       ...score, firstAttempt: score.accepted && attempts <= 1 && !usage.failures,
       clarification: answer.includes('?'), durationMs, calls: usage.calls, reasoning: usage.reasoning,
       cacheHitRate: usage.cacheHitRate, toolErrors: usage.failures, attempts }
-  } finally { child.stdin.end() }
+  })
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

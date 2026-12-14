@@ -1,7 +1,7 @@
 const counters = () => ({
   requests: 0, durationMs: 0, calls: 0, workerCalls: 0, handoffs: 0, failures: 0,
   blocked: 0, batchedCommands: 0, denials: 0, executionErrors: 0, toolCounts: {}, modelCounts: {},
-  fastPathCompleted: 0, fastPathRejections: {},
+  fastPathCompleted: 0, fastPathRejections: {}, failureKinds: {},
   input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: null,
 })
 
@@ -27,7 +27,7 @@ export function createStats() {
     const total = totals[active.key] ??= counters()
     for (const key of Object.keys(total)) {
       if (active[key] != null && typeof active[key] === 'number') total[key] = (total[key] ?? 0) + active[key]
-      else if (key === 'toolCounts' || key === 'modelCounts' || key === 'fastPathRejections') {
+      else if (key === 'toolCounts' || key === 'modelCounts' || key === 'fastPathRejections' || key === 'failureKinds') {
         for (const [name, count] of Object.entries(active[key])) total[key][name] = (total[key][name] ?? 0) + count
       }
     }
@@ -69,6 +69,9 @@ export function createStats() {
       } else if (event.toolName === 'ctx_batch_execute' && Array.isArray(event.input?.commands)) {
         active.batchedCommands += event.input.commands.length
       }
+    },
+    failure(kind) {
+      if (active) active.failureKinds[kind] = (active.failureKinds[kind] ?? 0) + 1
     },
     blocked() {
       if (!active) return

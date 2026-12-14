@@ -585,8 +585,20 @@ test('fast path requires verification and falls back to review after tool errors
   }
 })
 
+test('missing path stays visible without raising effort and stats omit private inputs', async t => {
+  const rpc = session(t, [{ name: 'read', args: { path: 'private-missing.txt' } }])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  await rpc('set_thinking_level', { level: 'medium' })
+  const messages = await rpc('prompt', { message: 'Inspect the file' })
+  assert.equal(JSON.parse(messages.at(-1).content[0].text).effort, 'medium')
+  const { last } = await rpc('prompt', { message: '/orchestrator-stats json' })
+  assert.equal(last.executionErrors, 1)
+  assert.deepEqual(last.failureKinds, { missingPath: 1 })
+  assert(!JSON.stringify(last).includes('private-missing'))
+})
+
 test('a real failure escalates effort one bounded step and success evidence recovers it', async t => {
-  const fail = { name: 'read', args: { path: 'missing.txt' } }
+  const fail = { name: 'bash', args: { command: 'exit 1' } }
   const read = { name: 'read', args: { path: 'execution-mode.json' } }
   const rpc = session(t, [handoff, fail, read, null, null])
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
@@ -719,6 +731,17 @@ test('a failed verification prevents reduced review effort despite a routine rep
   await rpc('set_thinking_level', { level: 'medium' })
   const messages = await rpc('prompt', { message: 'Inspect the value' })
   assert.equal(JSON.parse(messages.at(-1).content[0].text).effort, 'xhigh')
+})
+
+test('an explicit red expectation covers one assertion run and not a regression', async t => {
+  const write = n => ({ name: 'write', args: { path: 'sample.test.js', content: `require('node:assert').equal(${n}, 0)` } })
+  const tests = { name: 'bash', args: { command: 'node --test' } }
+  const rpc = session(t, [{ name: handoff.name, args: { report: 'Test first', expectRed: true } }, write(1), tests, write(2), tests])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  await rpc('prompt', { message: 'Test first' })
+  const { last } = await rpc('prompt', { message: '/orchestrator-stats json' })
+  assert.deepEqual(last.failureKinds, { expectedTestFailure: 1, testFailure: 1 })
+  assert.equal(last.executionErrors, 2)
 })
 
 test('failed verification can run again after an executor correction', async t => {
