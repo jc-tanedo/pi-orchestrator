@@ -1,10 +1,25 @@
-import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { linkSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { getAgentDir } from '@earendil-works/pi-coding-agent'
 const isDirectModel = model => model.provider !== 'orchestrator' && model.api !== 'pi-virtual'
 
 const pairId = name => /^[a-z0-9][a-z0-9 _-]{0,63}$/i.test(name) ? name.toLowerCase().replace(/[ _]+/g, '-') : undefined
+
+function atomicWrite(path, pair, exclusive) {
+  const temporary = path + '.' + randomUUID() + '.tmp'
+  try {
+    writeFileSync(temporary, JSON.stringify(pair, null, 2), { flag: 'wx', mode: 0o600 })
+    if (exclusive) linkSync(temporary, path)
+    else renameSync(temporary, path)
+  } finally {
+    try {
+      unlinkSync(temporary)
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+    }
+  }
+}
 
 export function directModels(ctx) {
   return new Map(
@@ -18,8 +33,8 @@ export function registerCustomPairs(pi, reserved, register) {
   const directory = join(getAgentDir(), 'orchestrator-pairs')
   const saved = new Map()
   function publish(pair) {
-    saved.set(pair.id, pair)
     register(pair)
+    saved.set(pair.id, pair)
   }
 
   // Register before session_start so Pi can restore a saved virtual selection.
@@ -30,8 +45,9 @@ export function registerCustomPairs(pi, reserved, register) {
     if (error.code !== 'ENOENT') console.warn(error.message)
   }
   for (const file of files.filter(file => file.endsWith('.json'))) {
+    const path = join(directory, file)
     try {
-      const pair = JSON.parse(readFileSync(join(directory, file), 'utf8'))
+      const pair = JSON.parse(readFileSync(path, 'utf8'))
       if (!pair?.id || typeof pair.name !== 'string' || pairId(pair.name) !== pair.id || reserved.includes(pair.id) ||
           file !== pair.id + '.json' || ![pair.planner, pair.executor].every(key => typeof key === 'string' && key.includes('/'))) {
         throw new Error('Invalid pair definition')
@@ -62,13 +78,15 @@ export function registerCustomPairs(pi, reserved, register) {
     const path = join(directory, id + '.json')
     try {
       mkdirSync(directory, { recursive: true, mode: 0o700 })
-      const target = existing ? path + '.' + randomUUID() : path
-      writeFileSync(target, JSON.stringify(pair, null, 2), { flag: 'wx', mode: 0o600 })
-      if (existing) renameSync(target, path)
+      atomicWrite(path, pair, !existing)
     } catch (error) {
       return ctx.ui.notify('Cannot save pair: ' + error.message, 'error')
     }
-    publish(pair)
+    try {
+      publish(pair)
+    } catch (error) {
+      return ctx.ui.notify(`Pair saved, but cannot register it in this session: ${error.message}`, 'error')
+    }
     ctx.ui.notify('Saved orchestrator/' + id + '. Select it with /model.', 'info')
   }
 

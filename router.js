@@ -12,7 +12,7 @@ Every new user message and every [plan review] hand-back starts in Plan mode.
   - Trivial, well-scoped, or already-agreed tasks (e.g. "go ahead", applying a proposed edit, committing/pushing, running a routine or multi-command verification/audit check): do not re-read files already in context, investigate, or run pre-checks—call exit_plan_mode alone on your first step with a 1-2 sentence plan.
   - Complex or multi-file work: inspect only what is needed to decide the approach, resolve ambiguity with the user, then call exit_plan_mode alone with a self-contained plan (target files and symbols, exact changes, simple fail-fast verification commands with expected outcomes, pitfalls, and a "Re-plan if:" list). Leave routine read-only checks, red-green/TDD test runs, and verification to Execute mode, and do not pass scripts or state across the handoff via codemode store/load.
   - On [plan review]: compare observed progress against the plan and any new user input, then call exit_plan_mode with remaining or revised steps, or answer directly if complete and verified.
-- Execute mode: Carry out the plan, run verification (using fail-fast commands with && or set -o pipefail for pipelines), and reply directly to the user when finished.
+- Execute mode: Carry out the plan, run verification (using fail-fast commands with && or set -o pipefail for pipelines), and reply directly to the user when finished. If you use read-only review delegates, run at most one focused review pass unless a blocking defect requires re-checking; do not chase speculative edge cases.
   - Do not call exit_plan_mode in Execute mode.
   - Call request_plan_review alone only when blocked, missing a design decision, or hitting a "Re-plan if:" trigger (two consecutive failing tool rounds also return to Plan mode).
 
@@ -48,29 +48,43 @@ const succeededTool = (results, toolName, policyDenials) => results.some(
   result => result.toolName === toolName && !result.isError && !policyDenials?.has(result.toolCallId),
 )
 
-export function isStallRound(state, results, policyDenials) {
+export function isStandaloneHandoff(content) {
+  const calls = content?.filter(part => part.type === 'toolCall') ?? []
+  if (!calls.some(call => [EXIT_PLAN_TOOL, REVIEW_TOOL].includes(call.name))) return undefined
+  return calls.length === 1 && [EXIT_PLAN_TOOL, REVIEW_TOOL].includes(calls[0].name)
+}
+
+function effectiveResults(results, standaloneHandoff) {
+  return standaloneHandoff === false
+    ? results.filter(result => ![EXIT_PLAN_TOOL, REVIEW_TOOL].includes(result.toolName))
+    : results
+}
+
+export function isStallRound(state, results, policyDenials, standaloneHandoff = true) {
+  const effective = effectiveResults(results, standaloneHandoff)
   return state.phase === 'execute'
-    && !succeededTool(results, REVIEW_TOOL, policyDenials)
-    && results.some(result => isToolFailure(result, policyDenials))
+    && !succeededTool(effective, REVIEW_TOOL, policyDenials)
+    && effective.some(result => isToolFailure(result, policyDenials))
     && state.failures + 1 >= 2
 }
 
-export function nextState(state, results, policyDenials) {
+export function nextState(state, results, policyDenials, standaloneHandoff = true) {
+  const effective = effectiveResults(results, standaloneHandoff)
   if (state.phase === 'plan') {
-    return succeededTool(results, EXIT_PLAN_TOOL, policyDenials)
+    return succeededTool(effective, EXIT_PLAN_TOOL, policyDenials)
       ? { phase: 'execute', failures: 0, handoffs: state.handoffs + 1 }
       : state
   }
-  if (succeededTool(results, REVIEW_TOOL, policyDenials)) {
+  if (succeededTool(effective, REVIEW_TOOL, policyDenials)) {
     return { phase: 'plan', failures: 0, handoffs: state.handoffs }
   }
-  if (results.some(result => isToolFailure(result, policyDenials))) {
+  if (effective.some(result => isToolFailure(result, policyDenials))) {
     const failures = state.failures + 1
     return failures >= 2
       ? { phase: 'plan', failures: 0, handoffs: state.handoffs }
       : { ...state, failures }
   }
-  if (results.some(result => !policyDenials?.has(result.toolCallId))) {
+  if (effective.some(result => !policyDenials?.has(result.toolCallId))) {
     return state.failures === 0 ? state : { ...state, failures: 0 }
   }
   return state

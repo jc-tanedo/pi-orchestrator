@@ -8,6 +8,7 @@ import {
   STALL_CUSTOM_TYPE,
   blockReason,
   isStallRound,
+  isStandaloneHandoff,
   isToolFailure,
   nextState,
   noticeOnly,
@@ -24,6 +25,13 @@ const astraPresets = new Map([
 const roleEfforts = (id, level) => id === 'astra-astra' ? astraPresets.get(level) ?? astraPresets.get('medium') : undefined
 const pairId = ([planner, executor]) => (planner + '-' + executor).toLowerCase()
 const modelPattern = family => new RegExp('^chatgpt/gpt-(\\d+(?:\\.\\d+)*)-' + family.toLowerCase() + '$')
+
+class MissingFamilyModelError extends Error {
+  constructor(family) {
+    super('No stable LiteLLM model found for family ' + family)
+    this.family = family
+  }
+}
 
 function latestModel(registry, family) {
   const pattern = modelPattern(family)
@@ -42,7 +50,7 @@ function latestModel(registry, family) {
     return 0
   })
   const latest = candidates.at(-1)?.model
-  if (!latest) throw new Error('No stable LiteLLM model found for family ' + family)
+  if (!latest) throw new MissingFamilyModelError(family)
   return latest
 }
 
@@ -59,11 +67,29 @@ function parseAttemptLimit(value) {
   return Number.isSafeInteger(limit) ? limit : undefined
 }
 
-function branchState(ctx) {
-  const entry = ctx.sessionManager.getBranch().findLast(
+function latestBranchState(ctx) {
+  return ctx.sessionManager.getBranch().findLast(
     item => item.type === 'custom' && item.customType === 'pi.virtual-model-state' && item.data?.provider === 'orchestrator',
   )
-  return entry?.data?.state ?? INITIAL_STATE
+}
+
+function branchState(ctx) {
+  return latestBranchState(ctx)?.data?.state ?? INITIAL_STATE
+}
+
+function latestAssistant(ctx) {
+  return ctx.sessionManager.getBranch().findLast(
+    item => item.type === 'message' && item.message?.role === 'assistant',
+  )?.message
+}
+
+function hasUnprocessedRound(ctx) {
+  const branch = ctx.sessionManager.getBranch()
+  const stateIndex = branch.findLastIndex(
+    item => item.type === 'custom' && item.customType === 'pi.virtual-model-state' && item.data?.provider === 'orchestrator',
+  )
+  const assistantIndex = branch.findLastIndex(item => item.type === 'message' && item.message?.role === 'assistant')
+  return assistantIndex > stateIndex
 }
 
 export default function orchestrator(pi) {
@@ -83,13 +109,13 @@ export default function orchestrator(pi) {
   let requestActive = false
   let modelSnapshot = new Map()
 
-  const resetRunState = () => {
-    requestActive = false
-    policyDenials.clear()
-  }
+  const resetRunState = () => { requestActive = false }
 
   pi.on('message_end', event => stats.message(event.message))
-  pi.on('session_tree', resetRunState)
+  pi.on('session_tree', () => {
+    resetRunState()
+    policyDenials.clear()
+  })
   pi.on('agent_settled', () => {
     resetRunState()
     stats.finish()
@@ -103,8 +129,10 @@ export default function orchestrator(pi) {
     executionMode: 'sequential',
     description: 'Planner only: call alone with a self-contained plan to hand execution to the executor.',
     parameters: Type.Object({ plan: Type.String({ minLength: 1 }) }),
-    async execute() {
-      stats.handoff()
+    async execute(_id, _params, _signal, _onUpdate, ctx) {
+      if (isStandaloneHandoff(latestAssistant(ctx)?.content) !== true) {
+        return { content: [{ type: 'text', text: 'Handoff tools must be the only tool call in an assistant response.' }], details: {}, isError: true }
+      }
       return {
         content: [{
           type: 'text',
@@ -123,8 +151,10 @@ export default function orchestrator(pi) {
     executionMode: 'sequential',
     description: 'Executor only: call alone to return control to plan mode on a blocker, missing decision, or Re-plan trigger.',
     parameters: Type.Object({ report: Type.String({ minLength: 1 }) }),
-    async execute(_id, { report }) {
-      stats.handoff()
+    async execute(_id, { report }, _signal, _onUpdate, ctx) {
+      if (isStandaloneHandoff(latestAssistant(ctx)?.content) !== true) {
+        return { content: [{ type: 'text', text: 'Handoff tools must be the only tool call in an assistant response.' }], details: {}, isError: true }
+      }
       return {
         content: [{
           type: 'text',
@@ -157,23 +187,30 @@ export default function orchestrator(pi) {
 
   pi.on('tool_call', (event, ctx) => {
     if (!selected(ctx)) return
-    stats.toolCall(event.toolName)
+    if (!event.parentToolCallId) stats.toolCall(event.toolName)
     const state = branchState(ctx)
     const reason = blockReason(state.phase, event.toolName, state.handoffs, maxAttempts)
-    if (!reason) return
-    policyDenials.add(event.toolCallId)
-    stats.blocked()
-    return { block: true, reason }
+    if (reason) {
+      policyDenials.add(event.toolCallId)
+      stats.blocked()
+      return { block: true, reason }
+    }
+    if ([EXIT_PLAN_TOOL, REVIEW_TOOL].includes(event.toolName) && isStandaloneHandoff(latestAssistant(ctx)?.content) !== true) {
+      policyDenials.add(event.toolCallId)
+      stats.blocked()
+      return { block: true, reason: 'Handoff tools must be the only tool call in an assistant response.' }
+    }
   })
 
   pi.on('tool_result', (event, ctx) => {
-    if (!selected(ctx)) return
+    if (!selected(ctx) || event.parentToolCallId) return
     stats.result(isToolFailure(event, policyDenials))
   })
 
   pi.on('turn_end', (event, ctx) => {
     if (!selected(ctx) || event.outcome !== 'completed') return
-    if (!isStallRound(branchState(ctx), event.toolResults, policyDenials)) return
+    const handoff = isStandaloneHandoff(latestAssistant(ctx)?.content)
+    if (!isStallRound(branchState(ctx), event.toolResults, policyDenials, handoff)) return
     return {
       entries: [...event.entries, {
         type: 'custom_message',
@@ -191,7 +228,7 @@ export default function orchestrator(pi) {
       try {
         snapshot.set(family, latestModel(registry, family))
       } catch (error) {
-        if (!(error instanceof Error) || error.message !== 'No stable LiteLLM model found for family ' + family) throw error
+        if (!(error instanceof MissingFamilyModelError) || error.family !== family) throw error
       }
     }
     return snapshot
@@ -224,15 +261,23 @@ export default function orchestrator(pi) {
           const notice = requestActive && request.reason === 'user' && noticeOnly(request.messages)
           const newRequest = request.reason === 'user' && !notice
           let state
+          let handoffAccepted = false
           if (newRequest) {
             policyDenials.clear()
             state = { ...INITIAL_STATE }
           } else {
-            const base = requestActive ? branchState(ctx) : (request.state ?? branchState(ctx))
+            const base = branchState(ctx)
             if (request.reason === 'continuation' || notice) {
               const last = request.messages.findLastIndex(message => message.role === 'assistant')
-              const results = request.messages.slice(last + 1).filter(message => message.role === 'toolResult')
-              state = nextState(base, results, policyDenials)
+              const assistant = request.messages[last]
+              const results = hasUnprocessedRound(ctx)
+                ? request.messages.slice(last + 1).filter(message => message.role === 'toolResult')
+                : []
+              const handoff = isStandaloneHandoff(assistant?.content)
+              state = nextState(base, results, policyDenials, handoff)
+              const expectedTool = base.phase === 'plan' ? EXIT_PLAN_TOOL : REVIEW_TOOL
+              handoffAccepted = Boolean(handoff && results.some(result => result.toolName === expectedTool
+                && !result.isError && !policyDenials.has(result.toolCallId)))
             } else {
               state = base
             }
@@ -240,10 +285,12 @@ export default function orchestrator(pi) {
             else if (state === base && base !== request.state) state = { ...base }
           }
           requestActive = true
-          stats.route(id + '/' + request.thinkingLevel, state.phase, newRequest)
           const family = state.phase === 'execute' ? executor : planner
+          const model = resolveModel(family)
+          if (handoffAccepted) stats.handoff()
+          stats.route(id + '/' + request.thinkingLevel, state.phase, newRequest)
           const thinkingLevel = efforts ? (state.phase === 'execute' ? efforts.executor : efforts.planner) : request.thinkingLevel
-          return { model: resolveModel(family), thinkingLevel, state }
+          return { model, thinkingLevel, state }
         },
       })
     }

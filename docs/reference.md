@@ -11,9 +11,9 @@ All routing state is pure and stored on Pi's session branch via `pi.virtual-mode
 ```
 
 - **New user turns:** Every genuine user message starts in `plan` mode (`INITIAL_STATE`), resetting per-request policy denial tracking. Automated ACP delegate notifications (`billion-context:delegate-notification` or `[acp_delegate ...]` system envelopes) continue the active phase rather than resetting to `plan`.
-- **Plan → Execute (`exit_plan_mode`):** Available only in `plan` mode. Increments `handoffs` (enforced against `/orchestrator-limit` / `PI_ORCHESTRATOR_MAX_ATTEMPTS`, defaulting to `unlimited`) and switches `phase` to `'execute'`.
+- **Plan → Execute (`exit_plan_mode`):** Available only in `plan` mode and must be the assistant response's only tool call. Increments `handoffs` (enforced against `/orchestrator-limit` / `PI_ORCHESTRATOR_MAX_ATTEMPTS`, defaulting to `unlimited`) and switches `phase` to `'execute'`.
 - **Execute → User (normal completion):** The executor implements the plan, verifies it, and answers the user directly without an extra post-hoc review turn.
-- **Execute → Plan (`request_plan_review` or stall):** The executor calls `request_plan_review` with a `[plan review]` report when hitting a blocker, missing decision, or `"Re-plan if:"` condition. Two consecutive failing executor tool rounds also inject a `[plan review]` custom message (`orchestrator-plan-review`) in `turn_end` and return `phase` to `'plan'`. Any non-denied succeeding tool round resets `failures` to `0`.
+- **Execute → Plan (`request_plan_review` or stall):** The executor calls `request_plan_review` with a `[plan review]` report when hitting a blocker, missing decision, or `"Re-plan if:"` condition; this handoff must be the response's only tool call. Two consecutive failing executor tool rounds also inject a `[plan review]` custom message (`orchestrator-plan-review`) in `turn_end` and return `phase` to `'plan'`. Any non-denied succeeding tool round resets `failures` to `0`.
 
 ## Tool access and prompt stability
 
@@ -23,9 +23,9 @@ All routing state is pure and stored on Pi's session branch via `pi.virtual-mode
 
 ## Branching, pair switches, and statistics
 
-- **Branch isolation:** `tool_call`, `turn_end`, and continuation `route()` calls read the latest `orchestrator` state from `ctx.sessionManager.getBranch()`, so navigating session branches (`/tree`) restores that branch's phase rather than keeping stale closure state.
+- **Branch isolation:** Every non-new, non-direct `route()` call, plus `tool_call` and `turn_end`, reads the latest `orchestrator` state from `ctx.sessionManager.getBranch()`. This branch-wide state is authoritative across virtual-model pairs, so navigating session branches (`/tree`) restores that branch's phase rather than using stale per-pair state.
 - **Mid-request pair switching:** Switching between `orchestrator/*` pairs mid-request preserves the active phase on the branch.
-- **Stats (`/orchestrator-stats`):** Tracks per-request and session totals in memory by `<pair>/<thinkingLevel>` across `plan` and `execute` phases (`calls`, `durationMs`, `handoffs`, `failures`, `blocked`, `toolCounts`, `modelCounts`, token counts, and `cacheHitRate`).
+- **Stats (`/orchestrator-stats`):** Tracks per-request and session totals in memory by `<pair>/<thinkingLevel>`, with `plan` and `execute` breakdowns (`calls`, `durationMs`, `handoffs`, `failures`, `blocked`, `toolCounts`, `modelCounts`, token counts, and `cacheHitRate`). A pair or thinking-level change mid-request is attributed to the active pair/level for each model call; nested Codemode calls are counted through their top-level Codemode result.
 
 ## Modules
 
@@ -48,7 +48,7 @@ pi --list-models orchestrator
 Run syntax checks and the offline unit + Pi RPC test suite:
 
 ```sh
-node --check index.js router.js custom-pairs.js stats.js
+npm run check
 npm test
 ```
 

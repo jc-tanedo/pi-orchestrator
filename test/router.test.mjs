@@ -10,10 +10,12 @@ import {
   blockReason,
   isDelegateNotice,
   isStallRound,
+  isStandaloneHandoff,
   isToolFailure,
   nextState,
   noticeOnly,
 } from '../router.js'
+import { createStats } from '../stats.js'
 
 test('router constants and protocol prompt describe two-phase orchestration', () => {
   assert.deepEqual(INITIAL_STATE, { phase: 'plan', failures: 0, handoffs: 0 })
@@ -85,6 +87,31 @@ test('isToolFailure ignores policy denials and handles nested codemode results',
   }, denials), true)
 })
 
+test('handoff is accepted only when it is the sole tool call in the assistant response', () => {
+  const handoff = { type: 'toolCall', name: EXIT_PLAN_TOOL }
+  const review = { type: 'toolCall', name: REVIEW_TOOL }
+  const check = { type: 'toolCall', name: 'read' }
+  assert.equal(isStandaloneHandoff([handoff]), true)
+  assert.equal(isStandaloneHandoff([review]), true)
+  assert.equal(isStandaloneHandoff([handoff, check]), false)
+  assert.equal(isStandaloneHandoff([handoff, handoff]), false)
+  assert.equal(isStandaloneHandoff([check]), undefined)
+  assert.deepEqual(nextState(INITIAL_STATE, [{ toolCallId: 'call_1', toolName: EXIT_PLAN_TOOL, isError: false }], new Set(), false), INITIAL_STATE)
+  const executing = { phase: 'execute', failures: 1, handoffs: 1 }
+  assert.deepEqual(nextState(executing, [
+    { toolCallId: 'call_handoff', toolName: REVIEW_TOOL, isError: true },
+    { toolCallId: 'call_failure', toolName: 'read', isError: true },
+  ], new Set(['call_handoff']), false), { phase: 'plan', failures: 0, handoffs: 1 })
+  assert.deepEqual(nextState(executing, [
+    { toolCallId: 'call_handoff', toolName: REVIEW_TOOL, isError: true },
+    { toolCallId: 'call_success', toolName: 'read', isError: false },
+  ], new Set(['call_handoff']), false), { phase: 'execute', failures: 0, handoffs: 1 })
+  assert.equal(isStallRound(executing, [
+    { toolCallId: 'call_handoff', toolName: REVIEW_TOOL, isError: true },
+    { toolCallId: 'call_success', toolName: 'read', isError: false },
+  ], new Set(), false), false)
+})
+
 test('nextState and isStallRound transition between plan and execute phases', () => {
   const denials = new Set(['call_denied'])
 
@@ -150,4 +177,29 @@ test('isDelegateNotice and noticeOnly distinguish ACP delegate notifications fro
   assert.equal(noticeOnly([realUser, assistant, structuredCustom]), true)
   assert.equal(noticeOnly([realUser, assistant, legacyCompleted, realUser]), false)
   assert.equal(noticeOnly([realUser, assistant]), false)
+})
+
+test('protocol prompt caps read-only review delegates to one focused pass', () => {
+  assert.match(PROTOCOL_PROMPT, /at most one focused review pass/i)
+  assert.match(PROTOCOL_PROMPT, /speculative edge cases/i)
+})
+
+test('stats human report omits redundant per-pair section for single-pair requests and includes it for multi-pair requests', () => {
+  const stats = createStats()
+  stats.route('astra-luna/high', 'plan', true)
+  stats.message({ role: 'assistant', model: 'chatgpt/gpt-6.3-astra', usage: { input: 10, cacheRead: 0, cacheWrite: 0, output: 5 } })
+  stats.finish()
+
+  const singleBeforeTotals = stats.report().split('Session totals')[0]
+  assert.match(singleBeforeTotals, /^Last request · astra-luna\/high\n/)
+  assert.equal(singleBeforeTotals.match(/plan · /g)?.length ?? 0, 1)
+  assert.doesNotMatch(singleBeforeTotals, /^astra-luna\/high · /m)
+
+  stats.route('astra-luna/high', 'plan', true)
+  stats.route('astra-sol/high', 'execute', false)
+  stats.finish()
+
+  const multiBeforeTotals = stats.report().split('Session totals')[0]
+  assert.match(multiBeforeTotals, /^astra-luna\/high · /m)
+  assert.match(multiBeforeTotals, /^astra-sol\/high · /m)
 })

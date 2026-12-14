@@ -46,7 +46,7 @@ export default function fakeModels(pi) {
     streamSimple(model, context, options) {
       const stream = createAssistantMessageEventStream()
       const stepData = script[step++]
-      const action = stepData?.name ? stepData : null
+      const actions = Array.isArray(stepData?.calls) ? stepData.calls : stepData?.name ? [stepData] : []
       const text = stepData?.answer ?? JSON.stringify({
         model: model.id,
         effort: options.reasoning,
@@ -56,8 +56,12 @@ export default function fakeModels(pi) {
           .filter(m => m.role === 'user')
           .flatMap(m => typeof m.content === 'string' ? [m.content] : m.content.filter(c => c.type === 'text').map(c => c.text)),
       })
-      const content = [{ type: 'text', text }]
-      if (action) content.push({ type: 'toolCall', id: 'call_' + step, name: action.name, arguments: action.args })
+      const content = [{ type: 'text', text }, ...actions.map((action, index) => ({
+        type: 'toolCall',
+        id: 'call_' + step + '_' + index,
+        name: action.name,
+        arguments: action.args,
+      }))]
       const message = {
         role: 'assistant',
         api: model.api,
@@ -68,7 +72,7 @@ export default function fakeModels(pi) {
           input: 1, output: 1, reasoning: 1, totalTokens: 5, cacheRead: 3, cacheWrite: 0,
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
         },
-        stopReason: action ? 'toolUse' : 'stop',
+        stopReason: actions.length ? 'toolUse' : 'stop',
         timestamp: Date.now(),
       }
       stream.push({ type: 'start', partial: message })
@@ -93,6 +97,13 @@ export default function fakeModels(pi) {
     description: 'Navigate to an entry id in the session tree',
     async handler(args, ctx) {
       await ctx.navigateTree(args.trim())
+    },
+  })
+
+  pi.registerCommand('test-continue', {
+    description: 'Start a continuation without a new user message',
+    async handler() {
+      pi.sendMessage({ customType: 'test-continue', content: 'Continue.', display: false }, { triggerTurn: true })
     },
   })
 }

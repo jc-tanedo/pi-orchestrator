@@ -60,7 +60,7 @@ Key design choices:
 | [index.js](index.js) | Pi extension wiring: virtual model pairs, `exit_plan_mode` and `request_plan_review` tools, branch state lookup, hooks, and slash commands. |
 | [router.js](router.js) | Pure two-phase state machine (`nextState`, `isStallRound`, `blockReason`), static `PROTOCOL_PROMPT`, policy-denial failure filtering, and ACP delegate-notice detection. |
 | [custom-pairs.js](custom-pairs.js) | Persistent user-defined pairs stored in `orchestrator-pairs/` under Pi's agent directory, plus `/orchestrator-create` and `/orchestrator-pairs`. |
-| [stats.js](stats.js) | In-memory request and session metrics split across `plan` and `execute` phases (`calls`, `durationMs`, `handoffs`, `blocked`, `failures`, token counts, and `cacheHitRate`). |
+| [stats.js](stats.js) | In-memory request and session metrics by pair/thinking level, split across `plan` and `execute` phases (`calls`, `durationMs`, `handoffs`, `blocked`, `failures`, token counts, and `cacheHitRate`). |
 
 ## Choose your pair
 
@@ -99,7 +99,7 @@ For mixed pairs and custom pairs, the selected thinking level applies to both ro
 | `/orchestrator-create` | Choose two direct models and name a custom pair. |
 | `/orchestrator-pairs` | List and edit saved custom pairs. |
 | `/orchestrator-limit` | Show or set the maximum planner-to-executor handoffs per user request (`<N>` or `unlimited`). |
-| `/orchestrator-stats` | Show timing, calls, handoffs, blocks, errors, and cache share (`json` for raw output). |
+| `/orchestrator-stats` | Show timing, calls, handoffs, blocks, errors, and cache share by pair/thinking level and phase (`json` for raw output). |
 | `/orchestrator-refresh` | Refresh the LiteLLM catalog and select the latest matching model versions. |
 | `PI_ORCHESTRATOR_MAX_ATTEMPTS` | Optional environment variable setting the default per-request handoff cap (positive integer or `unlimited`, default `unlimited`). |
 

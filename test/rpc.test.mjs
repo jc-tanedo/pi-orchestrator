@@ -1,10 +1,20 @@
-import test from 'node:test'
+import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
+
+const testHomes = new Set()
+const temporaryHome = prefix => {
+  const home = mkdtempSync(join(tmpdir(), prefix))
+  testHomes.add(home)
+  return home
+}
+after(() => {
+  for (const home of testHomes) rmSync(home, { recursive: true, force: true })
+})
 
 const exitPlan = { name: 'exit_plan_mode', args: { plan: 'Implement the requested change and verify.' } }
 const reviewPlan = { name: 'request_plan_review', args: { report: 'Hit a design question; need planner guidance.' } }
@@ -13,7 +23,7 @@ const customPlanner = 'other/chatgpt/gpt-6.3-astra'
 const customExecutor = 'litellm/chatgpt/gpt-6-luna'
 
 function session(t, script = [], options = {}) {
-  const home = options.home ?? mkdtempSync(join(tmpdir(), 'orchestrator-test-'))
+  const home = options.home ?? temporaryHome('orchestrator-test-')
   const child = spawn('pi', [
     '--mode', 'rpc', '--no-session', '--tools', '+codemode', '-ne',
     '-e', 'builtin:codemode', ...(options.beforeExtensions ?? []).flatMap(ext => ['-e', ext]), '-e', resolve('index.js'), '-e', resolve('test/models.js'),
@@ -31,14 +41,56 @@ function session(t, script = [], options = {}) {
       ...(options.maxAttempts === undefined ? {} : { PI_ORCHESTRATOR_MAX_ATTEMPTS: String(options.maxAttempts) }),
     },
   })
-  t.after(() => child.stdin.end())
+  const childFinished = new Promise(resolveFinished => {
+    child.once('exit', resolveFinished)
+    child.once('error', resolveFinished)
+  })
+  const waitForChild = async timeout => {
+    let timer
+    const finished = await Promise.race([
+      childFinished.then(() => true),
+      new Promise(resolveTimeout => { timer = setTimeout(() => resolveTimeout(false), timeout) }),
+    ])
+    clearTimeout(timer)
+    return finished
+  }
+  t.after(async () => {
+    child.stdin.end()
+    if (child.exitCode !== null || child.signalCode !== null) return
+    if (await waitForChild(5000)) return
+    child.kill('SIGTERM')
+    if (await waitForChild(2000)) return
+    child.kill('SIGKILL')
+    await waitForChild(2000)
+  })
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+  const nextLine = async (type, deadline) => {
+    let timer
+    const remaining = Math.max(0, deadline - Date.now())
+    const outcome = await Promise.race([
+      lines.next().then(line => ({ line })),
+      new Promise(resolveTimeout => {
+        timer = setTimeout(() => resolveTimeout({ timeout: true }), remaining)
+      }),
+    ])
+    clearTimeout(timer)
+    if (outcome.timeout) {
+      child.kill('SIGTERM')
+      if (!await waitForChild(1000)) {
+        child.kill('SIGKILL')
+        await waitForChild(1000)
+      }
+      throw new Error(`Pi timed out waiting for ${type} response`)
+    }
+    return outcome.line
+  }
   const messages = []
   const notifications = []
   return async (type, params = {}) => {
+    const deadline = Date.now() + (options.responseTimeout ?? 15000)
     child.stdin.write(JSON.stringify({ type, ...params }) + '\n')
     while (true) {
-      const line = await lines.next()
+      const line = await nextLine(type, deadline)
       assert(!line.done, 'Pi exited before replying to ' + type)
       const event = JSON.parse(line.value)
       if (event.type === 'extension_ui_request' && event.method === 'notify') {
@@ -62,7 +114,7 @@ function session(t, script = [], options = {}) {
           assert.equal(event.data?.disposition, 'handled')
           return JSON.parse(notifications.at(-1))
         }
-        if (event.command === 'prompt' && event.success && event.data?.disposition === 'handled') return { handled: true }
+        if (event.command === 'prompt' && event.success && event.data?.disposition === 'handled' && params.message !== '/test-continue') return { handled: true }
         if (event.success === true) continue
       }
       if (event.command !== type) continue
@@ -84,8 +136,24 @@ test('pure question stays on planner and does not invoke executor', async t => {
   assert.deepEqual(replies.map(m => m.model), ['chatgpt/gpt-6.10-astra'])
 })
 
+test('mixed handoff and work calls do not switch phases or count a handoff', async t => {
+  const rpc = session(t, [
+    { calls: [exitPlan, check] },
+    null,
+  ])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const messages = await rpc('prompt', { message: 'Do work' })
+  const payloads = assistantPayloads(messages)
+  assert.equal(payloads[1].model, 'chatgpt/gpt-6.10-astra')
+  assert.equal(messages.find(result => result.toolName === 'bash')?.isError, false)
+  assert.equal(messages.find(result => result.toolName === exitPlan.name)?.isError, true)
+  const { last } = await rpc('prompt', { message: '/orchestrator-stats json' })
+  assert.equal(last.handoffs, 0)
+  assert.equal(last.blocked, 1)
+})
+
 test('plan mode blocks edits unconditionally even on natural prompts without keywords and executor finishes directly', async t => {
-  const home = mkdtempSync(join(tmpdir(), 'orchestrator-direct-'))
+  const home = temporaryHome('orchestrator-direct-')
   const blockedWrite = { name: 'write', args: { path: 'out.txt', content: 'planner attempt' } }
   const blockedCodemodeWrite = { name: 'codemode', args: { code: "await tools.write({ path: 'out.txt', content: 'nested' })" } }
   const pipedBash = { name: 'bash', args: { command: 'printf "hi\\n" | wc -l' } }
@@ -120,6 +188,11 @@ test('plan mode blocks edits unconditionally even on natural prompts without key
   assert.equal(last.blocked, 2)
   assert.equal(last.failures, 0, 'policy denials in plan mode and nested codemode must not count as failures')
   assert.equal(last.handoffs, 1)
+  const { entries } = await rpc('get_entries')
+  const stateEntry = entries.findLast(entry => entry.type === 'custom'
+    && entry.customType === 'pi.virtual-model-state'
+    && entry.data?.provider === 'orchestrator')
+  assert.deepEqual(Object.keys(stateEntry.data.state).sort(), ['failures', 'handoffs', 'phase'])
 })
 
 test('multi-turn clarification followed by natural approval still gates planner and delegates to executor', async t => {
@@ -203,7 +276,7 @@ test('real user steering resets to plan mode while ACP delegate notices preserve
 test('mid-request pair switch preserves execute phase and system prompt/tools stay static across phases', async t => {
   const rpc = session(t, [
     exitPlan,
-    { ...check, switchTo: 'sol-luna' },
+    { ...check, switchTo: 'astra-sol' },
     { name: 'write', args: { path: 'done.txt', content: 'ok' } },
     null,
   ])
@@ -213,17 +286,95 @@ test('mid-request pair switch preserves execute phase and system prompt/tools st
   assert.deepEqual(payloads.map(p => p.model), [
     'chatgpt/gpt-6.10-astra',
     'chatgpt/gpt-6-luna',
-    'chatgpt/gpt-6-luna',
-    'chatgpt/gpt-6-luna',
+    'chatgpt/gpt-6.10-sol',
+    'chatgpt/gpt-6.10-sol',
   ])
   assert.equal(payloads[0].system, payloads[1].system)
   assert.deepEqual(payloads[0].tools, payloads[1].tools)
   assert(payloads[0].tools.includes('exit_plan_mode'))
   assert(payloads[0].tools.includes('request_plan_review'))
   assert.equal(messages.find(m => m.toolName === 'write').isError, false)
+  const { last, totals } = await rpc('prompt', { message: '/orchestrator-stats json' })
+  assert.equal(last.pairs['astra-luna/medium'].calls, 2)
+  assert.equal(last.pairs['astra-sol/medium'].calls, 2)
+  assert.equal(totals['astra-luna/medium'].calls, 2)
+  assert.equal(totals['astra-luna/medium'].phases.plan.calls, 1)
+  assert.equal(totals['astra-luna/medium'].phases.execute.calls, 1)
+  assert.equal(totals['astra-sol/medium'].calls, 2)
+  assert.equal(totals['astra-sol/medium'].phases.execute.calls, 2)
 
   const next = await rpc('prompt', { message: 'Next question' })
-  assert.equal(assistantPayloads(next)[0].model, 'chatgpt/gpt-6.10-sol')
+  assert.equal(assistantPayloads(next)[0].model, 'chatgpt/gpt-6.10-astra')
+})
+
+test('branch-authoritative phase governs continuations after switching pairs and navigating', async t => {
+  const home = temporaryHome('orchestrator-branch-phase-')
+  const write = { name: 'write', args: { path: 'continued.txt', content: 'execute phase' } }
+  const rpc = session(t, [{ answer: 'Plan complete.' }, exitPlan, { answer: 'Execution complete.' }, write, null], { home })
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  await rpc('prompt', { message: 'First task' })
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'sol-luna' })
+  await rpc('prompt', { message: 'Second task' })
+
+  const { entries } = await rpc('get_entries')
+  const executeState = entries.findLast(entry => entry.type === 'custom'
+    && entry.customType === 'pi.virtual-model-state'
+    && entry.data?.provider === 'orchestrator'
+    && entry.data?.modelId === 'sol-luna'
+    && entry.data?.state?.phase === 'execute')
+  assert(executeState, 'the Sol-Luna execute phase must be persisted')
+  const plannerState = entries.findLast(entry => entry.type === 'custom'
+    && entry.customType === 'pi.virtual-model-state'
+    && entry.data?.provider === 'orchestrator'
+    && entry.data?.modelId === 'astra-luna')
+  assert.equal(plannerState?.data?.state?.phase, 'plan', 'Astra-Luna retains its stale per-pair planner state')
+  const executeIndex = entries.findIndex(entry => entry.id === executeState.id)
+  const completedAssistant = entries.slice(executeIndex + 1).findLast(entry => entry.type === 'message' && entry.message.role === 'assistant')
+  assert(completedAssistant, 'the completed executor response must follow its state entry')
+
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  await rpc('prompt', { message: '/test-navigate ' + completedAssistant.id })
+  const continuation = await rpc('prompt', { message: '/test-continue' })
+  assert.equal(continuation.find(result => result.toolName === 'write')?.isError, false)
+  assert.deepEqual(assistantPayloads(continuation).map(payload => payload.model), [
+    'chatgpt/gpt-6-luna',
+    'chatgpt/gpt-6-luna',
+  ])
+})
+
+test('branch-authoritative plan state overrides a stale executor state from another pair', async t => {
+  const home = temporaryHome('orchestrator-branch-plan-')
+  const write = { name: 'write', args: { path: 'blocked.txt', content: 'must stay blocked' } }
+  const rpc = session(t, [exitPlan, null, null, write, null], { home })
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  await rpc('prompt', { message: 'Complete one task' })
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'sol-luna' })
+  await rpc('prompt', { message: 'Start a new task in plan mode' })
+
+  const { entries } = await rpc('get_entries')
+  const planState = entries.findLast(entry => entry.type === 'custom'
+    && entry.customType === 'pi.virtual-model-state'
+    && entry.data?.provider === 'orchestrator'
+    && entry.data?.modelId === 'sol-luna'
+    && entry.data?.state?.phase === 'plan')
+  assert(planState, 'the Sol-Luna plan phase must be persisted')
+  const executorState = entries.findLast(entry => entry.type === 'custom'
+    && entry.customType === 'pi.virtual-model-state'
+    && entry.data?.provider === 'orchestrator'
+    && entry.data?.modelId === 'astra-luna')
+  assert.equal(executorState?.data?.state?.phase, 'execute', 'Astra-Luna retains its stale per-pair executor state')
+  const planIndex = entries.findIndex(entry => entry.id === planState.id)
+  const completedAssistant = entries.slice(planIndex + 1).findLast(entry => entry.type === 'message' && entry.message.role === 'assistant')
+  assert(completedAssistant, 'the completed planner response must follow its state entry')
+
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  await rpc('prompt', { message: '/test-navigate ' + completedAssistant.id })
+  const continuation = await rpc('prompt', { message: '/test-continue' })
+  assert.deepEqual(assistantPayloads(continuation).map(payload => payload.model), [
+    'chatgpt/gpt-6.10-astra',
+    'chatgpt/gpt-6.10-astra',
+  ])
+  assert.equal(continuation.find(result => result.toolName === 'write')?.isError, true)
 })
 
 test('tree navigation restores phase from the target branch', async t => {
@@ -309,8 +460,54 @@ test('attempt limits work via env var and /orchestrator-limit command', async t 
   assert.deepEqual(second.filter(m => m.role === 'toolResult').map(r => r.isError), [false])
 })
 
+test('custom pair loading skips malformed definitions without renaming or creating lock files', async t => {
+  const home = temporaryHome('pair-malformed-')
+  const directory = join(home, 'agent', 'orchestrator-pairs')
+  mkdirSync(directory, { recursive: true })
+  writeFileSync(join(directory, 'my-team.json'), '{ truncated')
+  writeFileSync(join(directory, 'good-team.json'), JSON.stringify({
+    id: 'good-team', name: 'Good Team', planner: customPlanner, executor: customExecutor,
+  }))
+  const answers = [customPlanner, customExecutor, 'My Team']
+  const notices = []
+  const rpc = session(t, [], {
+    home,
+    extra: true,
+    notify: message => notices.push(message),
+    dialog: () => answers.shift(),
+  })
+  const available = (await rpc('get_available_models')).models
+  assert(available.some(model => model.provider === 'orchestrator' && model.id === 'good-team'))
+  assert.equal(available.some(model => model.provider === 'orchestrator' && model.id === 'my-team'), false)
+  assert.equal(readFileSync(join(directory, 'my-team.json'), 'utf8'), '{ truncated')
+  assert.deepEqual(readdirSync(directory).sort(), ['good-team.json', 'my-team.json'])
+
+  await rpc('prompt', { message: '/orchestrator-create' })
+  assert.equal(notices.some(message => message.startsWith('Cannot save pair:')), true)
+  assert.equal(readFileSync(join(directory, 'my-team.json'), 'utf8'), '{ truncated')
+  assert.deepEqual(readdirSync(directory).sort(), ['good-team.json', 'my-team.json'])
+})
+
+test('custom pair loading works concurrently without lock files', async t => {
+  const home = temporaryHome('pair-concurrent-')
+  const directory = join(home, 'agent', 'orchestrator-pairs')
+  mkdirSync(directory, { recursive: true })
+  writeFileSync(join(directory, 'my-team.json'), JSON.stringify({
+    id: 'my-team', name: 'My Team', planner: customPlanner, executor: customExecutor,
+  }))
+  const rpc1 = session(t, [], { home, extra: true })
+  const rpc2 = session(t, [], { home, extra: true })
+  const [models1, models2] = await Promise.all([
+    rpc1('get_available_models'),
+    rpc2('get_available_models'),
+  ])
+  assert(models1.models.some(model => model.provider === 'orchestrator' && model.id === 'my-team'))
+  assert(models2.models.some(model => model.provider === 'orchestrator' && model.id === 'my-team'))
+  assert.deepEqual(readdirSync(directory), ['my-team.json'])
+})
+
 test('custom pairs create, persist, repair, and reject invalid/duplicate names', async t => {
-  const home = mkdtempSync(join(tmpdir(), 'pair-test-'))
+  const home = temporaryHome('pair-test-')
   const answers = [customPlanner, customExecutor, 'My Team']
   const rpc = session(t, [], {
     home,
@@ -345,11 +542,32 @@ test('custom pairs create, persist, repair, and reject invalid/duplicate names',
     },
   })
   await repair('prompt', { message: '/orchestrator-pairs' })
+  const savedPair = JSON.parse(readFileSync(join(home, 'agent', 'orchestrator-pairs', 'my-team.json'), 'utf8'))
+  assert.deepEqual(savedPair, { id: 'my-team', name: 'My Team', planner: customExecutor, executor: customExecutor })
+  const refreshed = session(t, [exitPlan, null], { home, extra: true })
+  await refreshed('set_model', { provider: 'orchestrator', modelId: 'my-team' })
+  const refreshedMessages = await refreshed('prompt', { message: 'Task after repair' })
+  assert.deepEqual(refreshedMessages.filter(m => m.role === 'assistant').map(m => m.provider + '/' + m.model), [customExecutor, customExecutor])
 
-  const dupAnswers = [customExecutor, customExecutor, 'Astra Luna', customExecutor, customExecutor, 'MY TEAM', null]
+  const dupAnswers = [customExecutor, customExecutor, 'bad/name', customExecutor, customExecutor, 'Astra Luna', customExecutor, customExecutor, 'MY TEAM', null]
   const dup = session(t, [], { home, extra: true, notify: msg => notices.push(msg), dialog: () => dupAnswers.shift() })
-  for (let i = 0; i < 3; i++) await dup('prompt', { message: '/orchestrator-create' })
+  for (let i = 0; i < 4; i++) await dup('prompt', { message: '/orchestrator-create' })
   assert.equal(notices.filter(msg => msg.includes('already in use')).length, 2)
+  assert.equal(notices.some(msg => msg.includes('Use 1-64 letters')), true)
+})
+
+test('unavailable executor does not count a failed model handoff', async t => {
+  const home = temporaryHome('orchestrator-missing-executor-')
+  const directory = join(home, 'agent', 'orchestrator-pairs')
+  mkdirSync(directory, { recursive: true })
+  writeFileSync(join(directory, 'broken.json'), JSON.stringify({
+    id: 'broken', name: 'Broken', planner: customPlanner, executor: 'other/missing-model',
+  }))
+  const rpc = session(t, [exitPlan], { home, extra: true })
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'broken' })
+  await rpc('prompt', { message: 'Try the unavailable executor' })
+  const { last } = await rpc('prompt', { message: '/orchestrator-stats json' })
+  assert.equal(last.handoffs, 0)
 })
 
 test('stats report plan/execute phases and switching to direct model restores normal tools', async t => {
@@ -377,8 +595,28 @@ test('stats report plan/execute phases and switching to direct model restores no
   assert.equal(direct.find(m => m.toolName === 'write').isError, false)
 })
 
+test('nested Codemode tool failures count once at the top level and phase', async t => {
+  const codemode = { name: 'codemode', args: { code: "await tools.read({ path: 'missing-nested-fixture-file' })" } }
+  const rpc = session(t, [codemode, null])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  await rpc('prompt', { message: 'Run a nested read that fails' })
+  const { last, totals } = await rpc('prompt', { message: '/orchestrator-stats json' })
+  const pair = last.pairs['astra-luna/medium']
+  assert.equal(last.failures, 1)
+  assert.equal(last.phases.plan.failures, 1)
+  assert.equal(last.toolCounts.codemode, 1)
+  assert.equal(last.toolCounts.read, undefined)
+  assert.equal(last.phases.plan.toolCounts.codemode, 1)
+  assert.equal(pair.failures, 1)
+  assert.equal(pair.phases.plan.failures, 1)
+  assert.equal(pair.toolCounts.codemode, 1)
+  assert.equal(pair.toolCounts.read, undefined)
+  assert.equal(totals['astra-luna/medium'].failures, 1)
+  assert.equal(totals['astra-luna/medium'].phases.plan.failures, 1)
+})
+
 test('protocol prompt survives when an earlier extension forces systemPrompt in before_agent_start', async t => {
-  const home = mkdtempSync(join(tmpdir(), 'orchestrator-forced-'))
+  const home = temporaryHome('orchestrator-forced-')
   const forcer = join(home, 'force-prompt.js')
   writeFileSync(forcer, `export default function forcePrompt(pi) {
   pi.on('before_agent_start', event => ({
