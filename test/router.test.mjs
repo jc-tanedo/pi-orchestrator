@@ -36,6 +36,14 @@ test('protocol prompt keeps routine checks and TDD runs in execute mode with fai
   assert.match(PROTOCOL_PROMPT, /set -o pipefail/i)
 })
 
+test('protocol prompt forbids mutating shell actions in plan mode and routes multi-command checks to execute mode', () => {
+  assert.match(PROTOCOL_PROMPT, /strictly read-only/i)
+  assert.match(PROTOCOL_PROMPT, /never run state-changing or external commands/i)
+  assert.match(PROTOCOL_PROMPT, /git commit\/push/i)
+  assert.match(PROTOCOL_PROMPT, /single quick read-only lookup/i)
+  assert.match(PROTOCOL_PROMPT, /multi-command verification\/audit check/i)
+})
+
 test('blockReason enforces unconditional plan-mode edit gate and attempt limits', () => {
   for (const tool of ['edit', 'write', 'apply_patch']) {
     assert.match(blockReason('plan', tool, 0, Infinity), /plan mode/i)
