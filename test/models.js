@@ -20,7 +20,10 @@ export default function fakeModels(pi) {
     name: 'ctx_batch_execute', label: 'Context Mode', description: 'Scripted Context Mode',
     parameters: { type: 'object', properties: {} },
     promptGuidelines: ['Use ctx_batch_execute for multiple related commands.'],
-    async execute() { return { content: [{ type: 'text', text: 'fixture ran' }] } },
+    async execute(_id, { queries }) {
+      const text = queries?.includes('large') ? 'x'.repeat(50000) : 'fixture ran'
+      return { content: [{ type: 'text', text }] }
+    },
   })
   let step = 0
   const sessionLabels = new Map()

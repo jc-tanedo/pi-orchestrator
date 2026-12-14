@@ -38,7 +38,7 @@ pi install git:github.com/jc-tanedo/pi-orchestrator
 To pin this prerelease instead:
 
 ```sh
-pi install git:github.com/jc-tanedo/pi-orchestrator@v0.2.0-experimental.3
+pi install git:github.com/jc-tanedo/pi-orchestrator@v0.2.0-experimental.4
 ```
 
 Start a new Pi session or run `/reload`. Open the model picker with `/model` and choose an `orchestrator` entry. If you have only Astra, choose **Astra / Astra**. Ask for work as you normally would. To return to a single model, select it in the same picker.

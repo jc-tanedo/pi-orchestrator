@@ -1,6 +1,7 @@
 const counters = () => ({
   requests: 0, durationMs: 0, calls: 0, workerCalls: 0, handoffs: 0, failures: 0,
-  blocked: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: null,
+  blocked: 0, batchedCommands: 0, denials: 0, executionErrors: 0, toolCounts: {}, modelCounts: {},
+  input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: null,
 })
 
 function summarize(row) {
@@ -24,7 +25,10 @@ export function createStats() {
     elapsed()
     const total = totals[active.key] ??= counters()
     for (const key of Object.keys(total)) {
-      if (active[key] != null) total[key] = (total[key] ?? 0) + active[key]
+      if (active[key] != null && typeof active[key] === 'number') total[key] = (total[key] ?? 0) + active[key]
+      else if (key === 'toolCounts' || key === 'modelCounts') {
+        for (const [name, count] of Object.entries(active[key])) total[key][name] = (total[key][name] ?? 0) + count
+      }
     }
     last = summarize(active)
     active = undefined
@@ -40,9 +44,10 @@ export function createStats() {
     },
     message(message, worker = false) {
       if (!active) return
-      if (message.role === 'toolResult' && message.isError) active.failures++
       if (message.role !== 'assistant') return
       const usage = message.usage ?? {}
+      const model = typeof message.model === 'string' ? message.model : message.model?.id ?? message.modelId
+      if (model) active.modelCounts[model] = (active.modelCounts[model] ?? 0) + 1
       active.calls++
       if (worker) active.workerCalls++
       else phase.calls++
@@ -52,7 +57,23 @@ export function createStats() {
       phase.cacheRead += usage.cacheRead ?? 0
       phase.inputTokens += (usage.input ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0)
     },
-    blocked() { if (active) active.blocked++ },
+    toolCall(name) {
+      if (active) active.toolCounts[name] = (active.toolCounts[name] ?? 0) + 1
+    },
+    result(event, failed = event.isError) {
+      if (!active) return
+      if (failed) {
+        active.executionErrors++
+        active.failures++
+      } else if (event.toolName === 'ctx_batch_execute' && Array.isArray(event.input?.commands)) {
+        active.batchedCommands += event.input.commands.length
+      }
+    },
+    blocked() {
+      if (!active) return
+      active.blocked++
+      active.denials++
+    },
     handoff() { if (active) active.handoffs++ },
     finish,
     report(json) {
@@ -61,7 +82,7 @@ export function createStats() {
       if (!last) return 'No completed orchestrator requests yet.'
       const line = row => [
         (row.durationMs / 1000).toFixed(2) + 's', row.calls + ' calls (' + row.workerCalls + ' worker)',
-        row.handoffs + ' handoffs', row.failures + ' tool errors', row.blocked + ' blocked',
+        row.handoffs + ' handoffs', row.failures + ' tool errors', row.blocked + ' blocked', row.batchedCommands + ' commands batched',
         'cache ' + (row.cacheHitRate == null ? 'n/a' : Math.round(row.cacheHitRate * 100) + '%'),
         'reasoning tokens ' + (row.reasoning ?? 'n/a'),
       ].join(' · ')

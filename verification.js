@@ -27,7 +27,24 @@ async function snapshot(cwd) {
       if (!stat.isFile()) throw Error('Unsupported file type')
       files.set(file, [line, stat.ino, stat.size, stat.ctimeNs].join(':'))
     }))
-    return { branch, files }
+    // npm updates this install record even when Git ignores node_modules.
+    const install = join(cwd, 'node_modules/.package-lock.json')
+    try {
+      const stat = await lstat(install, { bigint: true })
+      if (!stat.isFile()) return
+      files.set(install, [stat.ino, stat.size, stat.ctimeNs].join(':'))
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+    }
+    return {
+      branch, files,
+      environment: JSON.stringify({ node: process.version, platform: process.platform, arch: process.arch,
+        path: process.env.PATH ?? '', nodeOptions: process.env.NODE_OPTIONS ?? '',
+        nodeEnv: process.env.NODE_ENV ?? '', ci: process.env.CI ?? '',
+        npmProduction: process.env.npm_config_production ?? '', pythonPath: process.env.PYTHONPATH ?? '',
+        pythonHome: process.env.PYTHONHOME ?? '', pythonHashSeed: process.env.PYTHONHASHSEED ?? '',
+        rustFlags: process.env.RUSTFLAGS ?? '', cargoHome: process.env.CARGO_HOME ?? '' }),
+    }
   } catch {
     // Includes conflicts, missing files, non-Git workspaces and timeouts.
     return undefined
@@ -35,19 +52,20 @@ async function snapshot(cwd) {
 }
 
 function changed(before, after) {
-  if (!before || !after || before.branch !== after.branch) return
+  if (!before || !after || before.branch !== after.branch || before.environment !== after.environment) return
   const paths = new Set([...before.files.keys(), ...after.files.keys()])
   return [...paths].filter(path => before.files.get(path) !== after.files.get(path))
 }
 
 export function createVerification() {
   const passed = new Map()
+  const failed = new Set()
   const edits = []
   let baseline
   async function inspect(cwd, review) {
     const now = passed.size ? await snapshot(cwd) : undefined
-    const lines = []
-    let stale = false
+    const lines = [...failed].map(command => command + ' failed or incomplete — verify again')
+    let stale = failed.size > 0
     for (const [command, before] of passed) {
       const paths = changed(before, now)
       const valid = paths?.every(docs)
@@ -66,10 +84,13 @@ export function createVerification() {
     async record(event, cwd) {
       const { toolName, input, isError, details } = event
       if (toolName === 'bash' && checks.has(input.command)) {
-        if (isError) {
+        if (isError || details?.isError || details?.incompleteExecution || details?.staleChecks
+            || (details?.exitCode !== undefined && details.exitCode !== 0)) {
+          failed.add(input.command)
           passed.delete(input.command)
           return
         }
+        failed.delete(input.command)
         const now = await snapshot(cwd)
         baseline ??= now
         passed.set(input.command, now)

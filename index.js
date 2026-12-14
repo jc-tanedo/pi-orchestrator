@@ -11,12 +11,30 @@ import { createStats } from './stats.js'
 import { runParallelTasks, maxWorkers } from './parallel.js'
 import { acceptSuggestion, canAcceptSuggestion, editorFactoryNeedsWrapping, extractFollowupSource, insertGhostText, isSuccessfulFinalTurn, isSuggestionGenerationCurrent, normalizeSuggestion, proxyEditorComponent, suggestionModels } from './followup.js'
 
-const initial = { executing: false, attempts: 0, failures: 0, mode: 'auto' }
+const initial = { executing: false, attempts: 0, failures: 0, recoveryEffort: 0, mode: 'auto' }
 const modes = ['auto', 'sequential', 'parallel']
 const handoff = 'orchestrator_handoff'
 const parallelTool = 'orchestrator_parallel'
-const inspectionTools = new Set(['read', 'grep', 'find', 'ls', 'bash', 'codemode', handoff, parallelTool])
+const inspectionTools = new Set(['read', 'grep', 'find', 'ls', 'bash', 'codemode', 'ctx_batch_execute', handoff, parallelTool])
 const simpleInspectionCommands = new Set(['pwd', 'ls', 'find', 'rg', 'grep', 'cat', 'head', 'tail', 'wc', 'file', 'which', 'printf', 'echo'])
+const simpleOptions = {
+  pwd: ['-L', '-P'],
+  ls: ['-a', '-A', '-l', '-h', '-R', '-1', '-d', '-t', '-S', '-r', '-F', '-G', '-n', '-i', '-s', '-x', '-C', '-m', '-Q', '--color=never', '--color=always', '--color=auto'],
+  find: ['-H', '-L', '-P', '-print', '-print0', '-prune', '-empty', '-name', '-iname', '-path', '-ipath', '-type', '-size', '-mtime', '-mmin', '-maxdepth', '-mindepth', '-user', '-group', '-newer', '-perm', '-links', '-inum', '-samefile'],
+  rg: ['-n', '--line-number', '-i', '--ignore-case', '-s', '--case-sensitive', '-S', '--smart-case', '-F', '--fixed-strings', '-L', '--follow', '-l', '--files-with-matches', '--files-without-match', '-c', '--count', '--count-matches', '--hidden', '--no-ignore', '--no-ignore-vcs', '--glob-case-insensitive', '--stats', '--heading', '--no-heading', '--color=never', '--color=always', '--color=auto', '--multiline', '-U', '--multiline-dotall', '-0', '--null', '--json', '--pretty', '--no-line-number', '--with-filename', '--no-filename', '--trim', '--crlf'],
+  grep: ['-E', '-F', '-G', '-P', '-i', '-w', '-x', '-v', '-n', '-H', '-h', '-r', '-R', '-l', '-L', '-c', '-o', '-q', '-s', '-z', '--line-number', '--ignore-case', '--recursive', '--no-messages', '--color=never', '--color=always', '--color=auto'],
+  cat: ['-n', '-b', '-s', '-A', '-e', '-t', '-v', '-u'],
+  head: ['-q', '-v', '-z'], tail: ['-q', '-v', '-f', '-F', '-s', '-z'],
+  wc: ['-c', '-l', '-m', '-w', '-L'],
+  file: ['-b', '-e', '-f', '-F', '-i', '-k', '-L', '-n', '-N', '-r', '-s', '-z'],
+  which: ['-a', '-s'], printf: [], echo: ['-n', '-e', '-E'],
+}
+const simpleValueOptions = {
+  rg: ['-g', '--glob', '-t', '--type', '-T', '--type-not', '-e', '--regexp', '-f', '--file', '-m', '--max-count', '--maxdepth', '--max-filesize', '--encoding', '-A', '-B', '-C', '--after-context', '--before-context', '--context'],
+  grep: ['-e', '--regexp', '-f', '--file', '-m', '--max-count', '-A', '-B', '-C', '--include', '--exclude', '--include-dir', '--exclude-dir'],
+  find: ['-maxdepth', '-mindepth', '-name', '-iname', '-path', '-ipath', '-type', '-size', '-mtime', '-mmin', '-user', '-group', '-newer', '-perm', '-links', '-inum', '-samefile'],
+  head: ['-n', '-c'], tail: ['-n', '-c', '-s'],
+}
 const readOnlyGitOptions = {
   status: new Set(['-s', '--short', '-b', '--branch', '--porcelain', '--porcelain=v1', '--porcelain=v2',
     '--long', '--ignored', '--no-renames', '--renames', '--ignore-submodules=all', '--untracked-files=no',
@@ -39,16 +57,57 @@ const readOnlyGitOptions = {
 }
 const readOnlyGitCommands = new Set(Object.keys(readOnlyGitOptions))
 
+function tokenizeInspectionCommand(command) {
+  if (typeof command !== 'string' || /[`$\\\n\r]/.test(command)) return
+  const args = []
+  let word = '', quote = '', started = false
+  for (const char of command) {
+    if (quote) {
+      if (char === quote) quote = ''
+      else word += char
+    } else if (char === "'" || char === '"') {
+      quote = char
+      started = true
+    } else if (char === ' ' || char === '\t') {
+      if (started) args.push(word), word = '', started = false
+    } else if (/^[;&|<>]$/.test(char)) return
+    else if (/^[\w./:+,@%=-]$/.test(char)) {
+      word += char
+      started = true
+    } else return
+  }
+  if (quote) return
+  if (started) args.push(word)
+  return args
+}
+
 function readOnlyBash(command) {
-  if (typeof command !== 'string' || /[;&|<>`$\\'"\n\r]/.test(command)) return false
-  const args = command.trim().split(/\s+/)
-  if (!args[0] || args.some(arg => !/^[\w./:+,@%=-]+$/.test(arg))) return false
+  const args = tokenizeInspectionCommand(command)
+  if (!args?.length) return false
+  // RTK rewrites these inspections before Pi dispatches the tool call.
+  if (args[0] === 'rtk' && ['ls', 'git', 'rg'].includes(args[1])) args.shift()
   const commandName = args[0]
   const options = args.slice(1)
   if (simpleInspectionCommands.has(commandName)) {
-    if (commandName === 'find' && options.some(arg => /^-(?:exec|execdir|delete|ok|okdir|fprint|fprint0|fprintf|fls)(?:$|=)/.test(arg))) return false
-    if (commandName === 'rg' && options.some(arg => arg === '--pre' || arg.startsWith('--pre='))) return false
-    if (commandName === 'file' && options.some(arg => arg.startsWith('-') && arg !== '--')) return false
+    const allowed = new Set(simpleOptions[commandName])
+    const takesValue = new Set(simpleValueOptions[commandName] ?? [])
+    let operandsOnly = false
+    for (let i = 0; i < options.length; i++) {
+      const arg = options[i]
+      if (operandsOnly) continue
+      if (arg === '--') {
+        if (commandName === 'find') return false
+        operandsOnly = true
+        continue
+      }
+      const [option, inlineValue] = arg.startsWith('--') && arg.includes('=') ? arg.split(/=(.*)/s, 2) : [arg, undefined]
+      if (takesValue.has(option)) {
+        if (inlineValue === undefined && !options[++i]) return false
+      } else if (arg.startsWith('-') && !allowed.has(arg)) {
+        const cluster = commandName === 'ls' && !arg.startsWith('--') ? [...arg.slice(1)] : []
+        if (!cluster.length || cluster.some(flag => !allowed.has('-' + flag) || takesValue.has('-' + flag))) return false
+      }
+    }
     return true
   }
   if (commandName === 'node') {
@@ -85,6 +144,22 @@ function incompleteContextExecution(event) {
   return event.input?.background === true || /process backgrounded|timed out|Exit code:\s*[1-9]\d*/i.test(output)
 }
 
+function readOnlyBatchExecution(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)
+      || Object.keys(input).some(key => !['commands', 'queries', 'concurrency', 'timeout', 'query_scope'].includes(key))) return false
+  const { commands, queries, concurrency, timeout, query_scope } = input
+  return Array.isArray(commands) && commands.length > 0 && commands.length <= maxWorkers
+    && Array.isArray(queries) && queries.length > 0 && queries.length <= maxWorkers
+    && queries.every(q => typeof q === 'string' && q.trim() && q.length <= 256)
+    && (query_scope === undefined || query_scope === 'batch')
+    && (timeout === undefined || Number.isInteger(timeout) && timeout > 0 && timeout <= 60000)
+    && (concurrency === undefined || Number.isInteger(concurrency) && concurrency > 0 && concurrency <= maxWorkers)
+    && commands.every(command => command && typeof command === 'object' && !Array.isArray(command)
+      && Object.keys(command).every(key => ['label', 'command'].includes(key))
+      && typeof command.label === 'string' && command.label.length <= 128
+      && typeof command.command === 'string' && command.command.length <= 4096 && readOnlyBash(command.command))
+}
+
 function readOnlyCodemodeCall(call) {
   let args = call.args
   if (typeof args === 'string') {
@@ -92,7 +167,8 @@ function readOnlyCodemodeCall(call) {
   }
   return ['ok', 'success'].includes(call.status)
     && (['read', 'grep', 'find', 'ls'].includes(call.name)
-      || (call.name === 'bash' && readOnlyBash(args?.command)))
+      || (call.name === 'bash' && readOnlyBash(args?.command))
+      || (call.name === 'ctx_batch_execute' && readOnlyBatchExecution(args)))
 }
 const selected = ctx => ctx.model?.provider === 'orchestrator'
 
@@ -119,20 +195,22 @@ function startRequest(messages, mode, canRunTests) {
   const command = canRunTests && raw.match(/^(?:please )?run (npm test|node --test)[.!]?$/i)?.[1]?.toLowerCase()
   if (command) return { ...initial, mode, executing: true, fastPath: true, command }
   const complex = /\b(architect\w*|design|migrat\w*|security|auth\w*|production|destructive|refactor\w*|multi[- ]file|feature|review)\b/i.test(text)
-  return { ...initial, mode, careful: complex || text.length > 1200 }
+  const simple = /^(?:please )?(?:hi|hello|thanks|(?:show |check |what is (?:the )?)?(?:git status|current (?:branch|directory)|working directory))[?.!]?$/i.test(text.trim())
+  return { ...initial, mode, simple, careful: complex || text.length > 1200 }
 }
 
 function adaptiveEffort(ceiling, request, state, results) {
   if (request.reason === 'direct' || request.reason === 'retry' || ceiling === 'low') return ceiling
-  if (state.careful || results.some(m => m.isError)) return ceiling
-  if (!state.attempts && !state.executing && !state.reviewing) {
-    const text = currentQuestion(requestText(request.messages))
-    if (/^(?:please )?(?:hi|hello|thanks|(?:show |check |what is (?:the )?)?(?:git status|current (?:branch|directory)|working directory))[?.!]?$/i.test(text?.trim())) return 'low'
+  if (state.recoveryEffort) {
+    const levels = ['low', 'medium', 'high', 'xhigh', 'max']
+    return levels[Math.min(levels.indexOf(ceiling) + state.recoveryEffort, levels.length - 1)] ?? ceiling
   }
+  if (state.careful) return ceiling
+  if (state.simple && !state.attempts && !state.executing && !state.reviewing) return 'low'
   if (state.fastPath && state.executing) return 'low'
   if (state.reviewing && state.routineReview && results.some(m => m.toolName === handoff)) return 'low'
   const inspections = results.length && results.every(m => ['read', 'grep', 'find', 'ls'].includes(m.toolName)
-    || (['bash', 'codemode'].includes(m.toolName) && m.details?.readOnlyInspection))
+    || (['bash', 'codemode', 'ctx_batch_execute'].includes(m.toolName) && m.details?.readOnlyInspection))
   if (!state.reviewing && inspections) {
     return results.every(m => ['ls', 'find'].includes(m.toolName)) ? 'low' : 'medium'
   }
@@ -194,10 +272,10 @@ For Bash, use only one approved simple inspection command; never chain commands,
 or use substitutions. Git commands are limited to status, diff, log, show, rev-parse, rev-list and ls-files.
 Never change files, Git state, configuration or external services, run side-effecting commands,
 or bypass restrictions through another tool. Delegate changes via orchestrator_handoff.
-Context Mode (ctx_*) is unavailable here, even through Codemode. Use enabled read-only tools for small inspections. Delegate checks requiring Context Mode via orchestrator_handoff.
+Group related checks automatically when available. Use ctx_batch_execute only for up to five simple, independently read-only Bash inspections with labels and up to five focused queries scoped to this batch. Use a timeout of at most 60000 ms and concurrency up to five, and never use ctx_execute for arbitrary work. Otherwise use enabled read-only tools for small inspections.
 Only dispatch read-only workers.`
 
-function rolePrompt({ executing, reviewing, answered, mode, fastPath, checked, careful, command }) {
+function rolePrompt({ simple, executing, reviewing, answered, mode, fastPath, checked, careful, command }) {
   if (command) return `Run only the explicitly requested test command ${command} once with Bash.
 Respect project and user restrictions. Hand off blockers. Report the actual result directly without editing anything.`
   const investigation = careful
@@ -230,8 +308,8 @@ Report high risk, unresolved decisions or uncertainty in the handoff fields. Set
 a previously reviewed push, trivial configuration change or narrow one-file correction. Require review for features, uncertain,
 sensitive or destructive work, and when the user requests it.
 On a blocker, revise only the affected steps or ask for the missing decision.`
-  const workers = mode === 'sequential' ? 'Do not dispatch workers.'
-    : `Use a maximum of ${maxWorkers} fresh workers only for substantial independent tasks with disjoint edits.
+  const workers = mode === 'sequential' || (mode === 'auto' && simple) ? 'Do not dispatch workers.'
+    : `Use a maximum of ${maxWorkers} fresh workers only for substantial, independent tasks that benefit from parallelism; avoid routine latency. Scale investigation to task complexity and risk, and keep editing scopes disjoint.
 ${mode === 'parallel' ? 'Prefer parallel work when eligible.' : 'Use workers only when the time saved justifies startup.'}
 Provide sharedContext with requirements, established facts and patterns. Assign each task specific files and a deliverable. Batch small checks locally.`
   return `${role}
@@ -315,14 +393,21 @@ export default function orchestrator(pi) {
   let modelSnapshot = new Map()
   let selectedPair = pairs[0]
   const failedCalls = new Set()
-  const contextDenials = new Set()
+  const deniedCalls = new Set()
+  const policyDenials = new Set()
   const readOnlyCalls = new Set()
   function deniedInspection(result) {
-    if (result.toolName.startsWith('ctx_') && contextDenials.has(result.toolCallId)) return true
-    // Codemode wraps a blocked nested tool. Mixed failures still require review.
-    const calls = result.details?.calls
-    return result.toolName === 'codemode' && calls?.length === 1 && calls[0].status === 'error'
-      && contextDenials.has(calls[0].id)
+    if (result.toolCallId && policyDenials.has(result.toolCallId)) return true
+    const failures = result.toolName === 'codemode' ? result.details?.calls?.filter(call => call.status === 'error') ?? [] : []
+    return failures.length > 0 && failures.every(call => policyDenials.has(call.id))
+  }
+
+  function executionFailure(result) {
+    if (deniedInspection(result)) return false
+    if (result.toolName === parallelTool && result.details?.isError) return true
+    if (result.toolName === 'ctx_execute' && (incompleteContextExecution(result) || !successfulContextExecution(result))) return true
+    const calls = result.toolName === 'codemode' ? result.details?.calls : undefined
+    return Boolean(result.isError || calls?.some(call => call.status === 'error'))
   }
   const callFingerprints = new Map()
   const followupSettingsType = 'orchestrator-followup-settings'
@@ -410,7 +495,7 @@ export default function orchestrator(pi) {
     name: parallelTool,
     label: 'Parallel workers',
     defaultActive: false,
-    description: 'Run substantial independent tasks. Share compact facts and constraints. Multiple editing tasks require disjoint files. Use readOnly for investigations.',
+    description: 'Batch only substantial independent tasks that benefit from parallelism; avoid routine latency. Scale by complexity and risk. Share compact facts and constraints. Multiple editing tasks require disjoint files. Use readOnly for investigations.',
     parameters: Type.Object({
       sharedContext: Type.Optional(Type.String({ maxLength: 3000 })),
       tasks: Type.Array(Type.Object({
@@ -561,7 +646,8 @@ blockers and evidence to the caller. Do not delegate.`,
     if (!head) return
     const sections = head.sections ??= {}
     if (!current.executing || current.command) {
-      const visible = current.command ? new Set(['bash', handoff]) : inspectionTools
+      const visible = current.command ? new Set(['bash', handoff]) : new Set(inspectionTools)
+      if (current.mode === 'auto' && current.simple) visible.delete(parallelTool)
       head.toolsAdded = head.toolsAdded?.filter(tool => visible.has(tool.name))
       if (sections.tools) {
         sections.tools = sections.tools.split('\n').filter(line => {
@@ -597,15 +683,17 @@ blockers and evidence to the caller. Do not delegate.`,
 
   pi.on('tool_call', (event, ctx) => {
     if (!selected(ctx)) return
+    stats.toolCall(event.toolName)
     const fingerprint = JSON.stringify([event.toolName, event.input])
     const block = reason => {
       stats.blocked()
-      failedCalls.add(fingerprint)
+      deniedCalls.add(fingerprint)
+      policyDenials.add(event.toolCallId)
       callFingerprints.delete(event.toolCallId)
       return { block: true, reason }
     }
     callFingerprints.set(event.toolCallId, fingerprint)
-    if (failedCalls.has(fingerprint)) {
+    if (deniedCalls.has(fingerprint) || failedCalls.has(fingerprint)) {
       return block(current.executing
         ? 'Repeated failed tool call. Stop immediately and call orchestrator_handoff alone with the failure evidence and decision needed; do not try another approach without a revised plan.'
         : 'Repeated failed tool call. Stop repeating it; do not claim success. Explain the inspection blocker to the user or choose a materially different read-only check.')
@@ -615,28 +703,37 @@ blockers and evidence to the caller. Do not delegate.`,
       return block('Only the requested test command is permitted on this route.')
     }
     const safeBash = event.toolName === 'bash' && readOnlyBash(event.input.command)
-    if (safeBash) readOnlyCalls.add(event.toolCallId)
+    const safeBatch = event.toolName === 'ctx_batch_execute' && readOnlyBatchExecution(event.input)
+    if (safeBash || safeBatch) readOnlyCalls.add(event.toolCallId)
     if ((current.reviewing || !current.executing) && event.toolName === 'bash' && !safeBash) {
       return block('Bash is read-only inspection on this route. Use one approved inspection command; do not chain commands or change Git state.')
     }
     if (current.executing) return
+    if (current.mode === 'auto' && current.simple && event.toolName === parallelTool) {
+      return block('Keep simple inspections local. Use a single read-only check.')
+    }
     if (event.toolName === handoff && current.attempts >= maxAttempts) {
       return block('Execution limit reached. Summarize progress and remaining blockers.')
     }
     if (event.toolName === handoff && recovery.stalls >= 2 && recovery.plans.has(normalizeReport(event.input.report ?? ''))) {
       return block('Execution stalled. Provide a materially different approach or report the blocker.')
     }
+    if (event.toolName === 'ctx_batch_execute' && !safeBatch) {
+      return block('Only up to five approved read-only inspection commands may be batched.')
+    }
     if (!inspectionTools.has(event.toolName)) {
-      if (!current.reviewing && event.toolName.startsWith('ctx_')) contextDenials.add(event.toolCallId)
       return block('Planner is read-only. Delegate execution via ' + handoff)
     }
   })
 
   pi.on('tool_result', async (event, ctx) => {
+    const denied = deniedInspection(event)
+    const failed = executionFailure(event)
+    stats.result(event, failed)
     const fingerprint = callFingerprints.get(event.toolCallId) || JSON.stringify([event.toolName, event.input])
     callFingerprints.delete(event.toolCallId)
-    if (event.isError) failedCalls.add(fingerprint)
-    else failedCalls.clear()
+    if (failed) failedCalls.add(fingerprint)
+    else if (!denied) failedCalls.clear()
     if (event.toolName === parallelTool && event.details?.isError) return { isError: true }
     if (selected(ctx) && incompleteContextExecution(event)) {
       return { details: { ...event.details, incompleteExecution: true } }
@@ -649,6 +746,14 @@ blockers and evidence to the caller. Do not delegate.`,
       }
     }
     if (readOnlyCalls.delete(event.toolCallId)) {
+      if (!current.executing && event.toolName === 'ctx_batch_execute') {
+        const text = event.content.map(part => part.text ?? '').join('\n')
+        const suffix = '\n[batch output truncated]'
+        if (text.length > 16000) return {
+          content: [{ type: 'text', text: text.slice(0, 16000 - suffix.length) + suffix }],
+          details: { ...event.details, readOnlyInspection: true },
+        }
+      }
       return { details: { ...event.details, readOnlyInspection: true } }
     }
     if (event.toolName === 'codemode' && !event.isError && event.details?.calls?.length
@@ -717,6 +822,10 @@ blockers and evidence to the caller. Do not delegate.`,
             const last = request.messages.findLastIndex(m => m.role === 'assistant')
             results = request.messages.slice(last + 1).filter(m => m.role === 'toolResult')
             const wasExecuting = state.executing
+            const actualFailures = results.some(executionFailure)
+            const recoveryEffort = actualFailures ? Math.min(2, (state.recoveryEffort ?? 0) + 1)
+              : results.some(result => !result.isError && !deniedInspection(result)) ? 0 : state.recoveryEffort ?? 0
+            state = { ...state, recoveryEffort }
             if (wasExecuting) {
               for (const result of results) {
                 if (result.isError) {
@@ -732,13 +841,17 @@ blockers and evidence to the caller. Do not delegate.`,
             const unsafeFastPathEvidence = wasExecuting && state.fastPath && results.some(m =>
               (m.toolName === 'ctx_execute' && !successfulContextExecution(m))
               || (m.toolName === 'codemode' && m.details?.calls?.some(call => !readOnlyCodemodeCall(call))))
-            if (unsafeFastPathEvidence || results.some(m => (m.isError && (wasExecuting || state.reviewing || !deniedInspection(m)))
-                || m.details?.staleChecks || m.toolName === parallelTool)) state = { ...state, careful: true, fastPath: false }
+            const unsafeResult = results.some(result => result.isError
+              && (wasExecuting || state.reviewing || !deniedInspection(result)))
+            if (unsafeFastPathEvidence || actualFailures || unsafeResult || results.some(m => m.details?.staleChecks || m.toolName === parallelTool)) state = { ...state, careful: true, fastPath: false }
             if (state.command && state.careful) {
               state = { ...state, command: undefined, executing: false }
             } else if (results.some(repeatedCallResult)) {
               state = { ...state, executing: false, failures: 0 }
             } else if (transfer) {
+              // Permissions change across roles. A planner denial cannot block an executor.
+              deniedCalls.clear()
+              failedCalls.clear()
               state = {
                 ...state,
                 executing: !state.executing,
@@ -766,7 +879,7 @@ blockers and evidence to the caller. Do not delegate.`,
                   || (state.command && m.toolName === 'bash') || successfulContextExecution(m))
                 state = { ...state, fastPath: safe, checked }
               }
-              const failures = results.some(m => m.isError) ? state.failures + 1 : 0
+              const failures = actualFailures ? state.failures + 1 : 0
               if (failures >= 2 || request.messages[last]?.stopReason === 'stop') {
                 const answered = request.messages[last]?.content.some(c => c.type === 'text' && c.text.trim())
                 state = { ...state, executing: false, command: undefined, reviewing: failures < 2, answered, failures: 0 }
@@ -790,8 +903,9 @@ blockers and evidence to the caller. Do not delegate.`,
             verification = createVerification()
             recovery = recoveryState()
             failedCalls.clear()
+            deniedCalls.clear()
             callFingerprints.clear()
-            contextDenials.clear()
+            policyDenials.clear()
             readOnlyCalls.clear()
           }
           const family = state.executing ? executor : planner
