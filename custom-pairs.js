@@ -2,12 +2,16 @@ import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { getAgentDir } from '@earendil-works/pi-coding-agent'
-import { suggestionModels } from './followup.js'
+const isDirectModel = model => model.provider !== 'orchestrator' && model.api !== 'pi-virtual'
 
 const pairId = name => /^[a-z0-9][a-z0-9 _-]{0,63}$/i.test(name) ? name.toLowerCase().replace(/[ _]+/g, '-') : undefined
 
 export function directModels(ctx) {
-  return new Map(suggestionModels(ctx.modelRegistry.getAvailable()).map(model => [model.provider + '/' + model.id, model]))
+  return new Map(
+    ctx.modelRegistry.getAvailable()
+      .filter(isDirectModel)
+      .map(model => [model.provider + '/' + model.id, model]),
+  )
 }
 
 export function registerCustomPairs(pi, reserved, register) {
@@ -42,9 +46,9 @@ export function registerCustomPairs(pi, reserved, register) {
     const available = directModels(ctx)
     const choices = [...available.keys()].sort()
     if (!choices.length) return ctx.ui.notify('No direct models are available.', 'error')
-    const planner = await ctx.ui.select('Planner and reviewer', choices)
+    const planner = await ctx.ui.select('Planner', choices)
     if (!planner) return
-    const executor = await ctx.ui.select('Executor and workers', choices)
+    const executor = await ctx.ui.select('Executor', choices)
     if (!executor) return
     const name = existing?.name ?? (await ctx.ui.input('Pair name', 'My Team'))?.trim()
     if (name === undefined) return

@@ -1,5 +1,0 @@
-# Pi Orchestrator Mode
-
-Adds Execution and optional Auto follow-up controls to Paseo composers using a Pi Orchestrator model. Execution mode is stored in agent metadata and synchronized to a per-agent file read by the Pi extension. Follow-up suggestions are off by default; select a direct Pi model to enable them. After a successful turn, the plugin sends the latest user request and assistant reply to that model through a short-lived Pi CLI process with tools, extensions, MCP, sessions, and context-file discovery disabled. It offers the short result as a composer pill above the input. Choosing the pill fills an empty composer draft for editing; it never sends the prompt or overwrites a non-empty draft.
-
-Install this local plugin from the Paseo daemon that hosts the Pi agent. Paseo places controls in the composer toolbar when space permits and in the overflow menu on narrow layouts/mobile. The Pi Orchestrator extension and this companion plugin must both be installed for these controls to work.

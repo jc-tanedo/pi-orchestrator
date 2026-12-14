@@ -1,0 +1,93 @@
+export const EXIT_PLAN_TOOL = 'exit_plan_mode'
+export const REVIEW_TOOL = 'request_plan_review'
+export const STALL_CUSTOM_TYPE = 'orchestrator-plan-review'
+export const INITIAL_STATE = Object.freeze({ phase: 'plan', failures: 0, handoffs: 0 })
+export const EDIT_TOOLS = new Set(['edit', 'write', 'apply_patch'])
+
+export const PROTOCOL_PROMPT = `Two-phase orchestration: Plan mode runs on the planner model; Execute mode runs on the executor model.
+
+Every new user message and every [plan review] hand-back starts in Plan mode.
+- Plan mode: Editing tools (edit, write, apply_patch) are refused; observational read, search, build, and test tools are allowed.
+  - Pure questions or explanations: answer directly without calling exit_plan_mode.
+  - Changes, tasks, or implementations: match plan depth to the request. For trivial, well-scoped, or already-agreed edits, call exit_plan_mode alone with a 1-2 sentence plan immediately. For complex or multi-file work, inspect with read-only tools first, resolve ambiguity with the user, then call exit_plan_mode alone with a self-contained plan (target files and symbols, exact changes, verification commands with expected outcomes, pitfalls, and a "Re-plan if:" list).
+  - On [plan review]: compare observed progress against the plan and any new user input, then call exit_plan_mode with remaining or revised steps, or answer directly if complete and verified.
+- Execute mode: Carry out the plan, run the specified verification, and reply directly to the user when finished.
+  - Do not call exit_plan_mode in Execute mode.
+  - Call request_plan_review alone only when blocked, missing a design decision, or hitting a "Re-plan if:" trigger (two consecutive failing tool rounds also return to Plan mode).
+
+Speak as one assistant; do not announce internal role switches unless asked.`
+
+export function blockReason(phase, toolName, handoffs = 0, maxAttempts = Infinity) {
+  if (phase === 'plan') {
+    if (EDIT_TOOLS.has(toolName)) {
+      return 'Editing tools are disabled in plan mode. Inspect if needed, then call exit_plan_mode with a plan.'
+    }
+    if (toolName === REVIEW_TOOL) return 'request_plan_review is only available in execute mode.'
+    if (toolName === EXIT_PLAN_TOOL && handoffs >= maxAttempts) {
+      return 'Execution limit reached. Summarize progress and remaining blockers.'
+    }
+    return undefined
+  }
+  if (toolName === EXIT_PLAN_TOOL) {
+    return 'exit_plan_mode is only available in plan mode. Use request_plan_review to hand back to the planner.'
+  }
+  return undefined
+}
+
+export function isToolFailure(result, policyDenials) {
+  if (policyDenials?.has(result.toolCallId)) return false
+  if (result.toolName === 'codemode') {
+    const errored = (result.details?.calls ?? []).filter(call => call.status === 'error')
+    if (errored.length > 0) return !errored.every(call => policyDenials?.has(call.id))
+  }
+  return Boolean(result.isError)
+}
+
+const succeededTool = (results, toolName, policyDenials) => results.some(
+  result => result.toolName === toolName && !result.isError && !policyDenials?.has(result.toolCallId),
+)
+
+export function isStallRound(state, results, policyDenials) {
+  return state.phase === 'execute'
+    && !succeededTool(results, REVIEW_TOOL, policyDenials)
+    && results.some(result => isToolFailure(result, policyDenials))
+    && state.failures + 1 >= 2
+}
+
+export function nextState(state, results, policyDenials) {
+  if (state.phase === 'plan') {
+    return succeededTool(results, EXIT_PLAN_TOOL, policyDenials)
+      ? { phase: 'execute', failures: 0, handoffs: state.handoffs + 1 }
+      : state
+  }
+  if (succeededTool(results, REVIEW_TOOL, policyDenials)) {
+    return { phase: 'plan', failures: 0, handoffs: state.handoffs }
+  }
+  if (results.some(result => isToolFailure(result, policyDenials))) {
+    const failures = state.failures + 1
+    return failures >= 2
+      ? { phase: 'plan', failures: 0, handoffs: state.handoffs }
+      : { ...state, failures }
+  }
+  if (results.some(result => !policyDenials?.has(result.toolCallId))) {
+    return state.failures === 0 ? state : { ...state, failures: 0 }
+  }
+  return state
+}
+
+// ACP can steer via a structured custom message or a legacy user-shaped envelope.
+export function isDelegateNotice(message) {
+  if (message.role === 'custom') return message.customType === 'billion-context:delegate-notification'
+  if (message.role !== 'user') return false
+  const content = message.content
+  const text = typeof content === 'string' ? content : content?.length === 1 && content[0].text
+  return typeof text === 'string'
+    && /^\[acp_delegate (?:completed|FAILED[^\]]*|cancelled)\] /.test(text)
+    && /\brunId `del_[\w-]+`/.test(text)
+    && /This is an automated system (?:message, NOT a user request|notification, NOT a user message)\./.test(text)
+}
+
+export function noticeOnly(messages) {
+  const tail = messages.slice(messages.findLastIndex(message => message.role === 'assistant') + 1)
+  return tail.some(isDelegateNotice) && !tail.some(message => message.role === 'user' && !isDelegateNotice(message))
+}
