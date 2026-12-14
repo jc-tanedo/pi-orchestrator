@@ -3,6 +3,20 @@ import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTo
 export default function fakeModels(pi) {
   const script = JSON.parse(process.env.SCRIPT)
   pi.registerTool({
+    name: 'ctx_execute', label: 'Context Execute', description: 'Scripted Context Mode execution',
+    parameters: { type: 'object', properties: { code: { type: 'string' }, success: { type: 'boolean' }, stale: { type: 'boolean' },
+      background: { type: 'boolean' }, softFail: { type: 'boolean' }, timedOut: { type: 'boolean' },
+      exitCode: { type: 'number' }, noDetails: { type: 'boolean' } } },
+    async execute(_id, { success = true, stale = false, background = false, softFail = false, timedOut = false,
+      exitCode = success ? 0 : 1, noDetails = false }) {
+      const text = background ? 'process backgrounded after timeout — still running'
+        : timedOut ? 'timed out after 10ms — partial output shown above'
+          : softFail ? 'Exit code: 1' : success ? 'verified' : 'command failed'
+      return { content: [{ type: 'text', text }], isError: !success && !softFail,
+        details: noDetails ? {} : { exitCode, staleChecks: stale } }
+    },
+  })
+  pi.registerTool({
     name: 'ctx_batch_execute', label: 'Context Mode', description: 'Scripted Context Mode',
     parameters: { type: 'object', properties: {} },
     promptGuidelines: ['Use ctx_batch_execute for multiple related commands.'],

@@ -38,7 +38,7 @@ pi install git:github.com/jc-tanedo/pi-orchestrator
 To pin this prerelease instead:
 
 ```sh
-pi install git:github.com/jc-tanedo/pi-orchestrator@v0.2.0-experimental.2
+pi install git:github.com/jc-tanedo/pi-orchestrator@v0.2.0-experimental.3
 ```
 
 Start a new Pi session or run `/reload`. Open the model picker with `/model` and choose an `orchestrator` entry. If you have only Astra, choose **Astra / Astra**. Ask for work as you normally would. To return to a single model, select it in the same picker.
@@ -84,7 +84,7 @@ The effort setting is an upper limit. Simple requests can use less reasoning. Mi
 Planning, review and workers can increase latency and model usage. Statistics are collected automatically in memory and reset when the extension reloads.
 
 > [!WARNING]
-> **The extension is not a sandbox.** Planning and review block direct file edits, but read-only use of Bash and Codemode depends on model instructions. Workers share the filesystem. Disable tools in Pi or use an isolated environment if you need to prevent changes to files or external services.
+> **The extension is not a sandbox.** Planning and review block direct edits and restrict Bash to simple, approved read-only inspection commands; Codemode nested calls are subject to the same tool restrictions. Workers share the filesystem, and these checks are not an OS-level security boundary. Disable tools in Pi or use an isolated environment if you need to prevent changes to files or external services.
 
 ## Paseo
 

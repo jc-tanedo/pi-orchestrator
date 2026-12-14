@@ -15,13 +15,13 @@ An exact request to run `npm test` or `node --test` can skip planning when Bash 
 <details>
 <summary><strong>Adaptive effort, fast paths, and completion reports</strong></summary>
 
-The router uses request text and tool results without a separate classification call. Simple greetings and status questions use low effort. After successful file inspections, planning and execution typically use at most medium effort, or low after `ls` and `find`. Workers keep the executor preset.
+The router uses request text and tool results without a separate classification call. Simple greetings and status questions use low effort. After successful file inspections, planning and execution typically use at most medium effort, or low after `ls` and `find`. Approved read-only Bash and Codemode inspections also lower subsequent effort. Workers keep the executor preset.
 
 Design work, migrations, explicit reviews, long instructions, errors, and retries retain the role ceiling. High risk, unresolved decisions, uncertainty, tool errors, parallel dispatch, multiple edited paths, or stale checks prevent shortcut completion. Compound shell commands can obscure risk.
 
 A leading Paseo chat history summary stays in context but does not set the effort for the new question. Direct command routing still requires an exact standalone request.
 
-On the first `orchestrator_handoff`, the planner can set `fastPath=true` for an authorized, low-risk operation. The executor can then finish directly at low effort after a successful inspection. A successful call does not prove the intended outcome; the executor must judge the evidence. An explicit completion handoff still requests review.
+On the first `orchestrator_handoff`, the planner can set `fastPath=true` for an authorized, low-risk operation. Work listed as unverified in the plan is expected work, not a completion gap. The executor can then finish directly at low effort after a successful inspection, including a successful foreground Context Mode `ctx_execute`. Tool errors, nonzero-exit output, background or timed-out partial output, and stale-check evidence still force review. A successful call does not prove the intended outcome; the executor must judge the evidence. An explicit completion handoff still requests review.
 
 The executor can correct regressions it introduced within scope, but reports unrelated issues without fixing them. A normal completion handoff includes `report`, `complete=true`, and six arrays of strings in `evidence`: `changes`, `acceptanceCriteria`, `verification`, `unverified`, `risks`, and `blockers`.
 
@@ -47,9 +47,9 @@ Review starts with acceptance criteria, excerpts from Pi edits, write paths, cha
 <details>
 <summary><strong>Tool access and recovery</strong></summary>
 
-Planners and reviewers can inspect with enabled `read`, `grep`, `find`, `ls`, `bash`, and `codemode` tools. Other direct tools, including `edit` and `write`, are hidden and blocked even through Codemode. This does not prevent shell side effects.
+Planners and reviewers can inspect with enabled `read`, `grep`, `find`, `ls`, `bash`, and `codemode` tools. Bash is restricted to a single simple inspection command: `pwd`, `ls`, `find`, `rg`, `grep`, `cat`, `head`, `tail`, `wc`, `file`, `which`, `printf`, `echo`, `node --check`, or read-only Git `status`, `diff`, `log`, `show`, `rev-parse`, `rev-list`, and `ls-files`. Shell chaining, redirection, substitutions, and options that can invoke side effects or write files are rejected. Other direct tools, including `edit` and `write`, are hidden and blocked even through Codemode. This is still not an OS-level sandbox.
 
-Context Mode tools remain execution-only. A planner blocked solely from calling a Context Mode tool can still request a fast path. The denial does not count as verification, and actual execution errors still require review.
+Context Mode tools remain execution-only; successful `ctx_execute` results can verify an executor fast path. A planner blocked solely from calling a Context Mode tool can still request a fast path. The denial does not count as verification, and actual execution errors still require review.
 
 Identical failed calls are blocked. Equivalent errors across attempts prompt a strategy change. Two consecutive executor rounds with tool errors return to planning; a successful round resets that counter.
 

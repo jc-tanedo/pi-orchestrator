@@ -258,6 +258,84 @@ test('a real planner failure alongside a Context Mode denial still requires revi
   assert.match(JSON.parse(messages.at(-1).content[0].text).system, /You are the reviewer/)
 })
 
+test('pending plan work does not by itself disqualify a checked routine fast path', async t => {
+  const plan = { name: handoff.name, args: { report: 'Update the README warning', fastPath: true,
+    evidence: { changes: ['README.md'], acceptanceCriteria: ['State experimental status'], verification: [],
+      unverified: ['Apply the planned README update'], risks: [], blockers: [], routine: true } } }
+  const rpc = session(t, [plan, check, null])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const messages = await rpc('prompt', { message: 'Make a routine README update' })
+  const replies = messages.filter(m => m.role === 'assistant').map(m => JSON.parse(m.content[0].text))
+  assert.match(replies[1].system, /Fast path/)
+  assert.doesNotMatch(replies.at(-1).system, /You are the reviewer/)
+})
+
+test('verified Context Mode execution can finish a routine fast path, but failures or stale checks cannot', async t => {
+  for (const [success, stale] of [[true, false], [false, false], [true, true]]) {
+    const run = { name: 'ctx_execute', args: { code: 'printf verified', success, stale } }
+    const rpc = session(t, [routine, run, null])
+    await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+    const messages = await rpc('prompt', { message: 'Run the verified check' })
+    const replies = messages.filter(m => m.role === 'assistant').map(m => JSON.parse(m.content[0].text))
+    if (success && !stale) assert.doesNotMatch(replies.at(-1).system, /You are the reviewer/)
+    else assert.match(replies.at(-1).system, /You are the reviewer/)
+  }
+})
+
+test('incomplete or failed Context Mode results cannot verify a routine fast path', async t => {
+  for (const args of [{ background: true }, { timedOut: true }, { code: 'grep missing', softFail: true }, { exitCode: 2 }]) {
+    const rpc = session(t, [routine, { name: 'ctx_execute', args }, check, null])
+    await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+    const messages = await rpc('prompt', { message: 'Check the value' })
+    assert.match(JSON.parse(messages.at(-1).content[0].text).system, /You are the reviewer/, JSON.stringify(args))
+  }
+})
+
+test('Context Mode failure followed by an inspection still requires review', async t => {
+  const rpc = session(t, [routine, { name: 'ctx_execute', args: { code: 'printf verified', exitCode: 2 } }, check, null])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const messages = await rpc('prompt', { message: 'Check the value' })
+  assert.match(JSON.parse(messages.at(-1).content[0].text).system, /You are the reviewer/)
+})
+
+test('Codemode caught failure followed by an inspection still requires review', async t => {
+  const code = "try { await tools.read({ path: 'missing.txt' }) } catch {} text('done')"
+  const rpc = session(t, [routine, { name: 'codemode', args: { code } }, check, null])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const messages = await rpc('prompt', { message: 'Check the value' })
+  assert.match(JSON.parse(messages.at(-1).content[0].text).system, /You are the reviewer/)
+})
+
+test('Context Mode success with empty details can verify a fast path', async t => {
+  const rpc = session(t, [routine, { name: 'ctx_execute', args: { code: 'printf verified', noDetails: true } }, null])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const messages = await rpc('prompt', { message: 'Check the value' })
+  assert.doesNotMatch(JSON.parse(messages.at(-1).content[0].text).system, /You are the reviewer/)
+})
+
+test('Codemode writes and caught errors cannot verify a routine fast path', async t => {
+  for (const code of [
+    "await tools.write({ path: 'example.txt', content: 'fixture' })",
+    "try { await tools.read({ path: 'missing.txt' }) } catch {} text('done')",
+  ]) {
+    const rpc = session(t, [routine, { name: 'codemode', args: { code } }, null])
+    await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+    const messages = await rpc('prompt', { message: 'Check the value' })
+    assert.match(JSON.parse(messages.at(-1).content[0].text).system, /You are the reviewer/)
+  }
+})
+
+test('safe Bash and Codemode inspections lower subsequent planning effort', async t => {
+  for (const tool of [check, { name: 'codemode', args: { code: "text(await tools.bash({ command: 'printf inspected' }))" } }]) {
+    const rpc = session(t, [tool, null])
+    await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
+    await rpc('set_thinking_level', { level: 'medium' })
+    const messages = await rpc('prompt', { message: 'Inspect the value' })
+    const replies = messages.filter(m => m.role === 'assistant').map(m => JSON.parse(m.content[0].text))
+    assert.equal(replies[1].effort, 'medium')
+  }
+})
+
 test('benchmark routine execution and ordinary review', async t => {
   for (const plan of [handoff, routine]) {
     const rpc = session(t, [plan, check])
@@ -534,7 +612,7 @@ for (const pair of ['astra-luna', 'sol-luna', 'astra-sol']) {
 test('planner and reviewer can inspect via Bash and Codemode while only executor sees edit tools', async t => {
   const bash = { name: 'bash', args: { command: 'printf inspected' } }
   const code = { name: 'codemode', args: { code: "text(await tools.bash({ command: 'printf inspected' }))" } }
-  const { messages } = await run(t, 'astra-luna', [bash, code, handoff, null, bash, code])
+  const { messages } = await run(t, 'astra-luna', [bash, code, handoff, null, bash, code], 'medium')
   const inspections = messages.filter(m => m.role === 'toolResult' && ['bash', 'codemode'].includes(m.toolName))
   assert.equal(inspections.length, 4)
   for (const result of inspections) {
@@ -554,6 +632,62 @@ test('Codemode cannot invoke the write tool during planning or review', async t 
   const results = messages.filter(m => m.role === 'toolResult' && m.toolName === 'codemode')
   assert.equal(results.length, 2)
   for (const result of results) assert.match(result.content.map(c => c.text).join(' '), /read-only|not available|not a function/i)
+})
+
+test('planner and reviewer cannot use Bash for Git mutations or compound shell commands', async t => {
+  const commands = ['git push origin main', 'git add README.md', 'printf inspected; git commit -am x',
+    'printf inspected > file', 'find . -exec echo example +', 'rg --pre=echo pattern .', 'find . -fprint results',
+    'git diff --output=results', 'git diff --out=results', 'git diff --textconv', 'git diff --ext-d',
+    'git -c core.fsmonitor=echo status', 'git log --output results', 'git rev-list --output=results HEAD',
+    'git log -Oorder --unknown', 'git show --no-such-option', 'find . -fprintf results %p',
+    'node --check --require ./fixture script.js', 'file -C -m fixture']
+  const rpc = session(t, commands.map(command => ({ name: 'bash', args: { command } })))
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const messages = await rpc('prompt', { message: 'Inspect the repository' })
+  const results = messages.filter(m => m.toolName === 'bash')
+  assert.equal(results.length, commands.length)
+  for (const [i, result] of results.entries()) {
+    assert.equal(result.isError, true, commands[i])
+    assert.match(result.content.map(c => c.text).join(' '), /read-only|inspection/i)
+  }
+})
+
+test('planner safe Git inspections use only recognized read-only options', async t => {
+  for (const command of ['git status --short', 'git diff --stat', 'git log --oneline -5',
+    'git rev-parse --show-toplevel', 'git rev-list --count HEAD', 'git ls-files --cached -- README.md']) {
+    const rpc = session(t, [{ name: 'bash', args: { command } }])
+    await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+    const messages = await rpc('prompt', { message: 'Inspect the repository' })
+    const result = messages.find(m => m.toolName === 'bash')
+    assert.doesNotMatch(result.content.map(c => c.text).join(' '), /Bash is read-only inspection/)
+    assert.equal(result.details.readOnlyInspection, true, command)
+  }
+})
+
+test('reviewer cannot use Bash for Git mutations', async t => {
+  const complete = { name: handoff.name, args: { report: 'Done', complete: true,
+    evidence: { changes: [], acceptanceCriteria: ['Inspect'], verification: ['Checked'], unverified: [], risks: [], blockers: [] } } }
+  const rpc = session(t, [handoff, complete, { name: 'bash', args: { command: 'git push origin main' } }])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const messages = await rpc('prompt', { message: 'Inspect this change' })
+  const result = messages.find(m => m.toolName === 'bash')
+  assert.equal(result.isError, true)
+  assert.match(result.content.map(c => c.text).join(' '), /read-only inspection/i)
+})
+
+test('planner still permits simple read-only Bash inspection', async t => {
+  const rpc = session(t, [check])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const messages = await rpc('prompt', { message: 'Inspect the value' })
+  assert.equal(messages.find(m => m.toolName === 'bash').isError, false)
+})
+
+test('Codemode cannot bypass the planner Bash allowlist', async t => {
+  const nested = { name: 'codemode', args: { code: "await tools.bash({ command: 'git push origin main' })" } }
+  const { messages } = await run(t, 'astra-luna', [nested])
+  const result = messages.find(m => m.toolName === 'codemode')
+  assert.equal(result.details.calls[0].status, 'error')
+  assert.match(result.details.calls[0].error, /read-only inspection/i)
 })
 
 test('planner cannot write even if it attempts a tool call', async t => {
