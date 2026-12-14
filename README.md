@@ -39,7 +39,7 @@ In [Pi](https://pi.dev/), one model can handle all three steps. With a model pai
    To pin the current experimental release instead:
 
    ```sh
-   pi install git:github.com/jc-tanedo/pi-orchestrator@v0.2.0-experimental.5
+   pi install git:github.com/jc-tanedo/pi-orchestrator@v0.2.0-experimental.6
    ```
 
 3. Run `/reload`, open `/model`, and choose an `orchestrator` model pair. Start with **Astra / Luna**; if only Astra is available, choose **Astra / Astra**.
@@ -108,7 +108,7 @@ Execution mode affects parallel work, not your model pair or reasoning effort.
 Statistics are collected automatically in memory and reset when Pi reloads the extension. Planning, review and parallel workers may add latency and model usage.
 
 > [!WARNING]
-> **This extension is not a sandbox.** Planning and review block direct edits and restrict Bash to simple, approved read-only inspection commands. Workers share the filesystem, and these checks are not an OS-level security boundary. Disable tools in Pi or use an isolated environment if you need to prevent file or external-service changes.
+> **This extension is not a sandbox.** Planners can use any tool enabled by Pi, including edits, writes, Bash and Context Mode. Reviewers are limited to read-only inspection tools and approved Bash commands. Workers share the filesystem, and these checks are not an OS-level security boundary. Use Pi permissions or an isolated environment if you need to prevent file or external-service changes.
 
 ## Paseo
 
@@ -134,6 +134,6 @@ Auto follow-up is off by default. When enabled, the selected provider uses your 
 | No Orchestrator models appear | Confirm Pi 1.10.0+, Node.js 22 and the Pi environment; run `/reload`. In Paseo, check the daemon host. |
 | `No stable LiteLLM model found` | Confirm the provider is named `litellm`, and that its model IDs match the required family format. Both models in a mixed pair must be available. |
 | An older model version is selected | Run `/orchestrator-refresh`. In Paseo, refresh the Pi provider catalog too. |
-| A Context Mode tool is unavailable during planning | Context Mode tools are for execution. Ask the assistant to delegate the check. |
+| A planner makes a direct change instead of delegating | Planners can use enabled tools directly. Ask for a handoff when you want the executor and reviewer workflow. |
 
 For implementation details, verification behavior, worker limits, context management and development notes, see the [technical reference](docs/reference.md).

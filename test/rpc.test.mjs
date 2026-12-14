@@ -171,7 +171,7 @@ test('Astra/Astra parallel workers use the execution effort in both roles', asyn
   }
 })
 
-test('each route gets its own instructions and uses the original request for review', async t => {
+test('planner gets all host tools while reviewer stays read-only', async t => {
   const { messages } = await run(t, 'astra-luna', [handoff])
   const prompts = messages.filter(m => m.role === 'assistant').map(m => JSON.parse(m.content[0].text).system)
   const [planner, executor, reviewer] = prompts
@@ -179,11 +179,11 @@ test('each route gets its own instructions and uses the original request for rev
     assert.match(prompt, /Speak as one assistant/)
     assert.equal(prompt.match(/You are the (planner|executor|reviewer)/g)?.length, 1)
   }
-  for (const prompt of [planner, reviewer]) {
-    assert.match(prompt, /Bash and Codemode.*read-only/)
-    assert.doesNotMatch(prompt, /^- (write:|edit:|Use (edit|write) )/m)
-  }
   assert.match(planner, /You are the planner/)
+  assert.match(planner, /all tools exposed by the host/)
+  assert.doesNotMatch(planner, /Bash and Codemode.*read-only/)
+  assert.match(reviewer, /Bash and Codemode.*read-only/)
+  assert.doesNotMatch(reviewer, /^- (write:|edit:|Use (edit|write) )/m)
   assert.match(planner, /complexity/)
   assert.match(executor, /You are the executor/)
   assert.match(executor, /routine implementation/)
@@ -224,7 +224,25 @@ test('Paseo history stays visible without setting effort for the current request
   }
 })
 
-test('planner permits only bounded read-only batched inspections', async t => {
+test('planner can use any enabled tool without read-only filtering', async t => {
+  const write = { name: 'write', args: { path: 'planner.txt', content: 'written by planner' } }
+  const rpc = session(t, [write])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const messages = await rpc('prompt', { message: 'Make a small edit' })
+  const planner = JSON.parse(messages.find(m => m.role === 'assistant').content[0].text)
+  assert(planner.tools.includes('write'))
+  assert.equal(messages.find(m => m.toolName === 'write').isError, false)
+})
+
+test('planner Bash no longer rejects compound read-only commands at the plugin layer', async t => {
+  const command = 'printf inspected; printf done'
+  const rpc = session(t, [{ name: 'bash', args: { command } }])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const messages = await rpc('prompt', { message: 'Inspect the value' })
+  assert.equal(messages.find(m => m.toolName === 'bash').isError, false)
+})
+
+test('planner batch commands are governed by the host tool, not a planner allowlist', async t => {
   const safe = { name: 'ctx_batch_execute', args: { commands: [
     { label: 'status', command: 'git status --short' },
     { label: 'files', command: 'rg -n "readOnlyBash" index.js' },
@@ -238,50 +256,47 @@ test('planner permits only bounded read-only batched inspections', async t => {
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   const messages = await rpc('prompt', { message: 'Inspect the repository' })
   const results = messages.filter(m => m.toolName === 'ctx_batch_execute')
-  assert.deepEqual(results.map(m => m.isError), [false, true, true, true])
+  assert.deepEqual(results.map(m => m.isError), [false, false, false, false])
   assert.equal(JSON.parse(messages.find(m => m.role === 'assistant').content[0].text).tools.includes('ctx_batch_execute'), true)
+  assert.doesNotMatch(JSON.parse(messages.find(m => m.role === 'assistant').content[0].text).system, /Use Codemode only for inspection/)
   assert.equal(results[0].details.readOnlyInspection, true)
-  assert.equal(results[1].isError, true)
-  assert.match(results[1].content.map(c => c.text).join(' '), /read-only inspection/i)
   const { last, totals } = await rpc('prompt', { message: '/orchestrator-stats json' })
-  assert.equal(last.batchedCommands, 2)
+  assert.equal(last.batchedCommands, 11)
   assert.equal(last.toolCounts.ctx_batch_execute, 4)
-  assert.equal(last.denials, 3)
-  assert.equal(totals[last.key].batchedCommands, 2)
+  assert.equal(last.denials, 0)
+  assert.equal(totals[last.key].batchedCommands, 11)
 })
 
-test('large planner batches return a bounded excerpt and disclose truncation', async t => {
+test('planner receives host-returned Context Mode output without a plugin cap', async t => {
   const rpc = session(t, [{ name: 'ctx_batch_execute', args: {
     commands: [{ label: 'files', command: 'ls' }], queries: ['large'],
   } }])
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   const messages = await rpc('prompt', { message: 'Inspect the repository' })
   const output = messages.find(m => m.toolName === 'ctx_batch_execute').content.map(c => c.text).join('')
-  assert(output.startsWith('xxx') && output.length <= 16000)
-  assert.match(output, /truncated/)
+  assert(output.startsWith('xxx') && output.length === 50000)
 })
 
-test('Context Mode denial is counted separately from execution errors', async t => {
+test('planner Context Mode calls are not denied by planner-only restrictions', async t => {
   const nested = { name: 'codemode', args: { code: 'text(await tools.ctx_batch_execute({}))' } }
   const rpc = session(t, [nested, routine, check])
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
   await rpc('prompt', { message: 'Inspect the value' })
   const { last } = await rpc('prompt', { message: '/orchestrator-stats json' })
-  assert(last.denials > 0)
+  assert.equal(last.denials, 0)
   assert.equal(last.executionErrors, 0)
 })
 
-test('Context Mode denial through Codemode preserves a verified routine route', async t => {
+test('planner Codemode receives no plugin-imposed inspection-only prompt', async t => {
   const nested = { name: 'codemode', args: { code: 'text(await tools.ctx_batch_execute({}))' } }
   const rpc = session(t, [nested, routine, check])
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
   const messages = await rpc('prompt', { message: 'Inspect the value' })
   const denied = messages.find(m => m.toolName === 'codemode')
-  assert.match(denied.content.map(c => c.text).join(' '), /read-only/)
+  assert(denied)
   const replies = messages.filter(m => m.role === 'assistant').map(m => JSON.parse(m.content[0].text))
-  assert.equal(replies.length, 4)
-  assert.match(replies[0].system, /ctx_batch_execute only for up to five simple/)
-  assert.match(replies[0].system, /never use ctx_execute/)
+  assert.doesNotMatch(replies[0].system, /Use Codemode only for inspection/)
+  assert.doesNotMatch(replies[0].system, /never use ctx_execute/)
   assert.match(replies[2].system, /ctx_batch_execute for multiple/)
   assert.equal(replies.at(-1).effort, 'low')
 })
@@ -314,12 +329,12 @@ test('plain executor answers get a corrections-only review, not a second full an
   assert.match(plan.content[0].text, /orchestrator_handoff.*complete=true/)
 })
 
-test('a real planner failure alongside a Context Mode denial still requires review', async t => {
+test('a real planner failure remains visible when Codemode Context Mode call succeeds', async t => {
   const nested = { name: 'codemode', args: { code: 'try { await tools.read({path:"missing"}) } catch {} await tools.ctx_batch_execute({})' } }
   const rpc = session(t, [nested, routine, check])
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
   const messages = await rpc('prompt', { message: 'Inspect the value' })
-  assert.deepEqual(messages.find(m => m.toolName === 'codemode').details.calls.map(c => c.status), ['error', 'error'])
+  assert.deepEqual(messages.find(m => m.toolName === 'codemode').details.calls.map(c => c.status), ['error', 'ok'])
   assert.match(JSON.parse(messages.at(-1).content[0].text).system, /You are the reviewer/)
   const { last } = await rpc('prompt', { message: '/orchestrator-stats json' })
   assert(last.executionErrors >= 1)
@@ -691,9 +706,9 @@ test('stats capture usage, role timing, blocks and cumulative pair/preset totals
   const { last } = await stats()
   assert.equal(last.calls, 4)
   assert.equal(last.handoffs, 1)
-  assert.equal(last.blocked, 1)
+  assert.equal(last.blocked, 0)
   assert.equal(last.failures, 0)
-  assert(last.denials >= 1)
+  assert.equal(last.denials, 0)
   assert.equal(last.executionErrors, 0)
   assert(last.toolCounts.write >= 1)
   assert.equal(last.modelCounts['chatgpt/gpt-6.10-astra'], last.calls)
@@ -739,7 +754,7 @@ for (const pair of ['astra-luna', 'sol-luna', 'astra-sol']) {
   })
 }
 
-test('planner and reviewer can inspect via Bash and Codemode while only executor sees edit tools', async t => {
+test('planner can inspect and use write tools; reviewer remains read-only', async t => {
   const bash = { name: 'bash', args: { command: 'printf inspected' } }
   const code = { name: 'codemode', args: { code: "text(await tools.bash({ command: 'printf inspected' }))" } }
   const { messages } = await run(t, 'astra-luna', [bash, code, handoff, null, bash, code], 'medium')
@@ -750,51 +765,47 @@ test('planner and reviewer can inspect via Bash and Codemode while only executor
     assert.equal(result.isError, false)
   }
   const replies = messages.filter(m => m.role === 'assistant').map(m => JSON.parse(m.content[0].text))
-  for (const [i, reply] of replies.entries()) {
-    assert(reply.tools.includes('bash') && reply.tools.includes('codemode'))
-    for (const name of ['edit', 'write']) assert.equal(reply.tools.includes(name), i === 3)
-  }
+  assert(replies[0].tools.includes('write'))
+  const reviewer = replies.find(reply => /You are the reviewer/.test(reply.system))
+  assert(reviewer)
+  for (const name of ['edit', 'write']) assert.equal(reviewer.tools.includes(name), false)
 })
 
-test('Codemode cannot invoke the write tool during planning or review', async t => {
+test('planner can write through Codemode while reviewer write access remains unavailable', async t => {
   const write = { name: 'codemode', args: { code: "await tools.write({ path: 'example.txt', content: 'fixture' })" } }
   const { messages } = await run(t, 'astra-luna', [write, handoff, null, write])
   const results = messages.filter(m => m.role === 'toolResult' && m.toolName === 'codemode')
   assert.equal(results.length, 2)
-  for (const result of results) assert.match(result.content.map(c => c.text).join(' '), /read-only|not available|not a function/i)
+  assert.equal(results[0].isError, false)
+  assert.equal(results[1].isError, true)
 })
 
-test('planner and reviewer cannot use Bash for Git mutations or compound shell commands', async t => {
-  const commands = ['git push origin main', 'git add README.md', 'printf inspected; git commit -am x',
-    'printf inspected > file', 'find . -exec echo example +', 'rg --pre=echo pattern .', 'find . -fprint results',
-    'git diff --output=results', 'git diff --out=results', 'git diff --textconv', 'git diff --ext-d',
-    'git -c core.fsmonitor=echo status', 'git log --output results', 'git rev-list --output=results HEAD',
-    'git log -Oorder --unknown', 'git show --no-such-option', 'find . -fprintf results %p',
-    'rg --unknown-option pattern .',
-    'node --check --require ./fixture script.js', 'file -C -m fixture']
-  const rpc = session(t, commands.map(command => ({ name: 'bash', args: { command } })))
+test('reviewer cannot use Bash for Git mutations or compound shell commands', async t => {
+  const commands = ['git push origin main', 'printf inspected; printf done']
+  const rpc = session(t, [handoff, { name: handoff.name, args: { complete: true, report: 'Done', evidence } },
+    ...commands.map(command => ({ name: 'bash', args: { command } }))])
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
-  const messages = await rpc('prompt', { message: 'Inspect the repository' })
+  const messages = await rpc('prompt', { message: 'Inspect this change' })
   const results = messages.filter(m => m.toolName === 'bash')
   assert.equal(results.length, commands.length)
-  for (const [i, result] of results.entries()) {
-    assert.equal(result.isError, true, commands[i])
-    assert.match(result.content.map(c => c.text).join(' '), /read-only|inspection/i)
+  for (const result of results) {
+    assert.equal(result.isError, true)
+    assert.match(result.content.map(c => c.text).join(' '), /read-only inspection/i)
   }
 })
 
-test('a denied Context Mode execution does not raise effort or count as a run', async t => {
+test('planner Context Mode execution is not denied by the plugin', async t => {
   const rpc = session(t, [{ name: 'ctx_execute', args: { code: 'pwd' } }])
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   await rpc('set_thinking_level', { level: 'medium' })
   const messages = await rpc('prompt', { message: 'Inspect this task' })
   const { last } = await rpc('prompt', { message: '/orchestrator-stats json' })
-  assert.equal(last.denials, 1)
+  assert.equal(last.denials, 0)
   assert.equal(last.executionErrors, 0)
   assert.equal(JSON.parse(messages.at(-1).content[0].text).effort, 'medium')
 })
 
-test('policy denials do not escalate effort or turn into execution failures', async t => {
+test('planner execution errors pass through to host tools and recovery', async t => {
   const denied = { name: 'bash', args: { command: 'git push origin main' } }
   const read = { name: 'read', args: { path: 'execution-mode.json' } }
   const rpc = session(t, [denied, read, null])
@@ -803,28 +814,24 @@ test('policy denials do not escalate effort or turn into execution failures', as
   const messages = await rpc('prompt', { message: 'Inspect the value' })
   const replies = messages.filter(m => m.role === 'assistant').map(m => JSON.parse(m.content[0].text))
   assert.equal(messages.find(m => m.toolName === 'bash').isError, true)
-  assert.equal(replies[1].effort, replies[0].effort)
+  assert.equal(replies[1].effort, 'max')
   const { last } = await rpc('prompt', { message: '/orchestrator-stats json' })
-  assert.equal(last.executionErrors, 0)
-  assert(last.denials >= 1)
+  assert(last.executionErrors >= 1)
+  assert.equal(last.denials, 0)
 })
 
-test('planner recognizes a single RTK rewrite and retains command restrictions', async t => {
-  const safe = ['rtk ls -la /tmp', 'rtk git -C /tmp status --short', 'rtk rg -n "foo|bar" -- index.js',
+test('RTK rewrites remain compatible with read-only review classification', async t => {
+  const commands = ['rtk ls -la /tmp', 'rtk git -C /tmp status --short', 'rtk rg -n "foo|bar" -- index.js',
     'rg -in "gemini orchestrator|gemini-orchestrator" README.md docs/', 'rtk rg -niF foo', 'grep -in foo README.md']
-  const denied = ['rtk rtk ls', 'rtk proxy ls', 'rtk git status --unknown', 'rtk ls -laZ',
-    'rtk rg -inZ foo', 'rg -ing foo', 'rg -in --pre=invalid foo', 'grep -inZ foo',
-    'rtk rg --pre=invalid foo', 'rtk ls && pwd', 'rtk ls "$(pwd)"', 'rtk ls > output',
-    'find . -- -exec echo {} "+"', 'find . -fprint output']
-  const rpc = session(t, [...safe, ...denied].map(command => ({ name: 'bash', args: { command } })))
+  const rpc = session(t, [handoff, { name: handoff.name, args: { complete: true, report: 'Done', evidence } },
+    ...commands.map(command => ({ name: 'bash', args: { command } }))])
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   const results = (await rpc('prompt', { message: 'Inspect the repository' })).filter(m => m.toolName === 'bash')
-  assert.equal(results.length, safe.length + denied.length)
-  safe.forEach((command, i) => assert.equal(results[i].details?.readOnlyInspection, true, command))
-  denied.forEach((command, i) => assert.match(results[safe.length + i].content[0].text, /read-only inspection/, command))
+  assert.equal(results.length, commands.length)
+  results.forEach((result, i) => assert.equal(result.details?.readOnlyInspection, true, commands[i]))
 })
 
-test('planner safe Git inspections use only recognized read-only options', async t => {
+test('inspection classification still recognizes safe Git commands', async t => {
   for (const command of ['git status --short', 'git diff --stat', 'git log --oneline -5',
     'git rev-parse --show-toplevel', 'git rev-list --count HEAD', 'git ls-files --cached -- README.md',
     'rg -n "function readOnlyBash" index.js', 'rg -n "foo|bar" -- index.js', 'ls', 'ls -la /tmp', 'git -C /tmp status --short']) {
@@ -837,18 +844,23 @@ test('planner safe Git inspections use only recognized read-only options', async
   }
 })
 
-test('reviewer cannot use Bash for Git mutations', async t => {
+test('reviewer cannot use Bash mutations or direct edit tools', async t => {
   const complete = { name: handoff.name, args: { report: 'Done', complete: true,
     evidence: { changes: [], acceptanceCriteria: ['Inspect'], verification: ['Checked'], unverified: [], risks: [], blockers: [] } } }
-  const rpc = session(t, [handoff, complete, { name: 'bash', args: { command: 'git push origin main' } }])
+  const bash = { name: 'bash', args: { command: 'git push origin main' } }
+  const write = { name: 'write', args: { path: 'reviewer.txt', content: 'must not write' } }
+  const rpc = session(t, [handoff, complete, bash, write])
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   const messages = await rpc('prompt', { message: 'Inspect this change' })
   const result = messages.find(m => m.toolName === 'bash')
+  const writeResult = messages.find(m => m.toolName === 'write')
   assert.equal(result.isError, true)
   assert.match(result.content.map(c => c.text).join(' '), /read-only inspection/i)
+  assert.equal(writeResult.isError, true)
+  assert.match(writeResult.content.map(c => c.text).join(' '), /read-only inspection tools/i)
 })
 
-test('a planner that repeats a policy-denied call stops without recording an execution failure', async t => {
+test('repeated host-tool failures still stop planner retries', async t => {
   const forbidden = { name: 'bash', args: { command: 'git push origin main' } }
   const rpc = session(t, [forbidden, forbidden, forbidden])
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
@@ -858,30 +870,40 @@ test('a planner that repeats a policy-denied call stops without recording an exe
   assert.match(errors[1].content.map(c => c.text).join(' '), /Repeated failed tool call/)
   assert.equal(messages.filter(m => m.role === 'toolResult').length, 2)
   const { last } = await rpc('prompt', { message: '/orchestrator-stats json' })
-  assert.equal(last.executionErrors, 0)
-  assert(last.denials >= 1)
+  assert.equal(last.executionErrors, 1)
+  assert.equal(last.denials, 1)
 })
 
-test('planner still permits simple read-only Bash inspection', async t => {
+test('planner still permits simple Bash inspection', async t => {
   const rpc = session(t, [check])
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   const messages = await rpc('prompt', { message: 'Inspect the value' })
   assert.equal(messages.find(m => m.toolName === 'bash').isError, false)
 })
 
-test('Codemode cannot bypass the planner Bash allowlist', async t => {
-  const nested = { name: 'codemode', args: { code: "await tools.bash({ command: 'git push origin main' })" } }
+test('planner Codemode can invoke compound Bash commands', async t => {
+  const nested = { name: 'codemode', args: { code: "text(await tools.bash({ command: 'printf first; printf second' }))" } }
   const { messages } = await run(t, 'astra-luna', [nested])
   const result = messages.find(m => m.toolName === 'codemode')
-  assert.equal(result.details.calls[0].status, 'error')
-  assert.match(result.details.calls[0].error, /read-only inspection/i)
+  assert.equal(result.details.calls[0].status, 'ok')
 })
 
-test('planner cannot write even if it attempts a tool call', async t => {
+test('planner writes are no longer blocked by planner-only restrictions', async t => {
   const write = { name: 'write', args: { path: 'example.txt', content: 'fixture' } }
   const { messages } = await run(t, 'astra-luna', [write, handoff, write])
   const results = messages.filter(m => m.role === 'toolResult' && m.toolName === 'write')
-  assert.deepEqual(results.map(m => m.isError), [true, false])
+  assert.deepEqual(results.map(m => m.isError), [false, false])
+})
+
+test('planner may dispatch an editing worker when useful', async t => {
+  const dispatch = { name: 'orchestrator_parallel', args: { tasks: [
+    { name: 'change', task: 'Make a small scoped change', files: ['example.txt'], deliverable: 'Updated example' },
+  ] } }
+  const { messages } = await run(t, 'astra-luna', [dispatch])
+  const result = messages.find(m => m.role === 'toolResult' && m.toolName === dispatch.name)
+  assert.equal(result.isError, false)
+  const worker = JSON.parse(result.content[0].text.split('\n')[1])
+  assert(worker.tools.includes('edit'))
 })
 
 test('a planner that repeats the same failed call stops with explicit feedback', async t => {
@@ -908,7 +930,7 @@ test('repeated failed tool calls are stopped and return control to planning', as
   assert.match(toolErrors[1].content.map(c => c.text).join(' '), /Repeated failed tool call/)
 })
 
-test('Auto mode keeps simple status requests local and exposes workers for a larger review', async t => {
+test('Auto mode exposes worker dispatch for simple requests too', async t => {
   const dispatch = { name: 'orchestrator_parallel', args: { tasks: [
     { name: 'one', task: 'Inspect one', readOnly: true },
     { name: 'two', task: 'Inspect two', readOnly: true },
@@ -917,9 +939,9 @@ test('Auto mode keeps simple status requests local and exposes workers for a lar
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   const simple = await rpc('prompt', { message: 'Check git status' })
   const tools = messages => JSON.parse(messages.find(m => m.role === 'assistant').content[0].text).tools
-  assert(!tools(simple).includes(dispatch.name))
+  assert(tools(simple).includes(dispatch.name))
   const { last } = await rpc('prompt', { message: '/orchestrator-stats json' })
-  assert.equal(last.workerCalls, 0)
+  assert.equal(last.workerCalls, 2)
   assert.equal(last.executionErrors, 0)
   assert(tools(await rpc('prompt', { message: 'Review the migration and its independent clients' })).includes(dispatch.name))
 })
@@ -1022,12 +1044,11 @@ test('parallel editing rejects overlapping file ownership before workers start',
   assert.match(result.content[0].text, /disjoint/)
 })
 
-test('planner can only dispatch read-only parallel tasks', async t => {
-  const dispatch = { name: 'orchestrator_parallel', args: { tasks: [{ name: 'change', task: 'Edit a file', readOnly: false }] } }
+test('planner can dispatch an editing parallel task', async t => {
+  const dispatch = { name: 'orchestrator_parallel', args: { tasks: [{ name: 'change', task: 'Edit a file' }] } }
   const { messages } = await run(t, 'astra-luna', [dispatch], 'high', 'parallel')
   const result = messages.find(m => m.role === 'toolResult' && m.toolName === 'orchestrator_parallel')
-  assert.equal(result.isError, true)
-  assert.match(result.content.map(c => c.text).join(' '), /planner may dispatch read-only/)
+  assert.equal(result.isError, false)
 })
 
 const plans = count => Array.from({ length: count }, (_, i) => ({

@@ -49,11 +49,11 @@ Review starts with acceptance criteria, excerpts from Pi edits, write paths, cha
 <details>
 <summary><strong>Tool access and recovery</strong></summary>
 
-Planners and reviewers can inspect with enabled `read`, `grep`, `find`, `ls`, `bash`, and `codemode` tools. Bash is restricted to a single simple inspection command: `pwd`, `ls`, `find`, `rg`, `grep`, `cat`, `head`, `tail`, `wc`, `file`, `which`, `printf`, `echo`, `node --check`, or read-only Git `status`, `diff`, `log`, `show`, `rev-parse`, `rev-list`, and `ls-files`. `ls`, `rg`, and `grep` accept combined short flags such as `rg -in "foo|bar" README.md` only when each flag is allowed and takes no value. Shell chaining, redirection, substitutions, and options that can invoke side effects or write files are rejected. Other direct tools, including `edit` and `write`, are hidden and blocked even through Codemode. This is still not an OS-level sandbox.
+Planners may use any tool enabled by Pi, including `edit`, `write`, Bash, Codemode and Context Mode. The plugin does not impose planner read-only or inspection allowlists. Pi's own tool permissions and the user's authorization still apply. This is not an OS-level sandbox.
 
-Quoted arguments and combined short flags for `ls` are supported. A single RTK prefix is recognized for `ls`, `git`, and `rg`. The same argument checks apply.
+Reviewers are limited to read-only inspection tools and `orchestrator_handoff`; edit and write tools are hidden and blocked. Reviewer Bash is limited to one simple inspection command: `pwd`, `ls`, `find`, `rg`, `grep`, `cat`, `head`, `tail`, `wc`, `file`, `which`, `printf`, `echo`, `node --check`, or read-only Git `status`, `diff`, `log`, `show`, `rev-parse`, `rev-list`, and `ls-files`. Chaining, redirection, substitutions and unapproved options are rejected. Reviewer Context Mode batches allow up to five labeled commands and five batch-scoped queries, with concurrency capped at five, timeouts at 60 seconds and returned text at 16,000 characters. A single RTK prefix is recognized for `ls`, `git` and `rg`. These are plugin checks, not an OS-level security boundary.
 
-When Context Mode is available, the planner and reviewer are prompted to group related inspections with `ctx_batch_execute`. Each batch allows up to five labeled commands and five batch-scoped queries. Each command must pass the Bash checks. Concurrency is capped at five, explicit timeouts at 60 seconds, and returned text at 16,000 characters. Other Context Mode tools remain execution-only. Successful `ctx_execute` results can verify an executor fast path. A planner blocked solely from calling a Context Mode tool can still request a fast path. The denial does not count as verification, and actual execution errors still require review.
+Successful `ctx_execute` results can verify an executor fast path. Actual execution errors still require review.
 
 The router blocks immediate retries of failed calls. Successful tool use allows a new attempt, including a test rerun after an edit. Denied calls stay blocked until a handoff or a new request. Equivalent errors across attempts prompt a strategy change. Two consecutive executor rounds with tool errors return to planning; a successful round resets that counter.
 
@@ -68,9 +68,8 @@ Each successful planner-to-executor handoff counts as an attempt. The count rese
 
 `orchestrator_parallel` runs up to **five independent tasks** in fresh Pi sessions using the pinned executor model. Each worker receives `sharedContext` (up to 3,000 characters) plus its own task, `files`, and `deliverable`.
 
-- Auto mode keeps greetings and simple status checks local. For larger tasks the model weighs independence, complexity, risk, and worker startup time.
-- Planners and reviewers can dispatch only read-only workers with `read`, `grep`, `find`, and `ls`.
-- Execution workers can use coding tools. Multiple editing workers must declare disjoint files. Overlapping normalized paths are rejected before launch, but assignments do not isolate the filesystem or resolve symlinks.
+- Planners can dispatch read-only or editing workers; reviewers can dispatch only read-only workers with `read`, `grep`, `find`, and `ls`.
+- Editing workers can use coding tools. Multiple editing workers must declare disjoint files. Overlapping normalized paths are rejected before launch, but assignments do not isolate the filesystem or resolve symlinks.
 - Workers have separate transcripts and no extensions. They do not inherit the parent transcript, extension lifecycle, or Billion Context state. Cancellation propagates to workers.
 - Each worker reuses a private random session ID across tool rounds. Pi forwards it as a provider cache hint, not a guarantee. Additional model calls can increase latency and quota use.
 

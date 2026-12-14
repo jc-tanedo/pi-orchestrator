@@ -275,7 +275,7 @@ or bypass restrictions through another tool. Delegate changes via orchestrator_h
 Group related checks automatically when available. Use ctx_batch_execute only for up to five simple, independently read-only Bash inspections with labels and up to five focused queries scoped to this batch. Use a timeout of at most 60000 ms and concurrency up to five, and never use ctx_execute for arbitrary work. Otherwise use enabled read-only tools for small inspections.
 Only dispatch read-only workers.`
 
-function rolePrompt({ simple, executing, reviewing, answered, mode, fastPath, checked, careful, command }) {
+function rolePrompt({ executing, reviewing, answered, mode, fastPath, checked, careful, command }) {
   if (command) return `Run only the explicitly requested test command ${command} once with Bash.
 Respect project and user restrictions. Hand off blockers. Report the actual result directly without editing anything.`
   const investigation = careful
@@ -301,19 +301,15 @@ ${answered
   ? 'The previous response was already visible. Report only corrections or missing results. If complete and accurate, confirm briefly without repeating it.'
   : 'Give one concise final answer with results, verification and limitations. Skip routine review announcements.'}`
       : `You are the planner. Answer questions directly. ${investigation}
-Scale the plan to task complexity. Resolve material ambiguity or missing authorization with the user.
-For changes, call orchestrator_handoff alone with the goal, constraints and verification. Include
-design decisions, acceptance criteria and risks where useful. Leave routine details to execution.
-Put settled choices in decisions and outstanding questions in openDecisions. Omit uncertainty when there is none. Report high risk explicitly. Set fastPath=true only for explicitly authorized, low-risk routine work with a simple check, such as
-a previously reviewed push, trivial configuration change or narrow one-file correction. Require review for features, uncertain,
-sensitive or destructive work, and when the user requests it.
+You can use all tools exposed by the host, within the user's permissions and authorization. Small, safe tasks may be completed directly. For substantial work, use orchestrator_handoff to delegate a scoped plan to the executor. Resolve material ambiguity or missing authorization with the user.
+Include design decisions, acceptance criteria and risks when useful. Put settled choices in decisions and outstanding questions in openDecisions. Omit uncertainty when there is none. Report high risk explicitly. Set fastPath=true only for explicitly authorized, low-risk routine work with a simple check. Require review for features, uncertain, sensitive or destructive work, and when the user requests it.
 On a blocker, revise only the affected steps or ask for the missing decision.`
-  const workers = mode === 'sequential' || (mode === 'auto' && simple) ? 'Do not dispatch workers.'
+  const workers = mode === 'sequential' ? 'Do not dispatch workers.'
     : `Use a maximum of ${maxWorkers} fresh workers only for substantial, independent tasks that benefit from parallelism; avoid routine latency. Scale investigation to task complexity and risk, and keep editing scopes disjoint.
 ${mode === 'parallel' ? 'Prefer parallel work when eligible.' : 'Use workers only when the time saved justifies startup.'}
 Provide sharedContext with requirements, established facts and patterns. Assign each task specific files and a deliverable. Batch small checks locally.`
   return `${role}
-${executing ? '' : inspectionRules}
+${reviewing ? inspectionRules : ''}
 Execution mode is ${mode}. ${workers}
 Reuse prior findings and batch independent checks when safe. Speak as one assistant.
 Do not announce internal roles or handoffs unless asked.`
@@ -513,7 +509,7 @@ export default function orchestrator(pi) {
     async execute(_id, { tasks, sharedContext }, signal, _onUpdate, ctx) {
       if (tasks.length > maxWorkers) return { content: [{ type: 'text', text: 'Parallel task limit is a maximum of ' + maxWorkers }], details: { isError: true } }
       if (current.mode === 'sequential') return { content: [{ type: 'text', text: 'Parallel workers are disabled in Sequential mode.' }], details: { isError: true } }
-      if (!current.executing && tasks.some(task => !task.readOnly)) return { content: [{ type: 'text', text: 'The planner may dispatch read-only parallel tasks only.' }], details: { isError: true } }
+      if (current.reviewing && tasks.some(task => !task.readOnly)) return { content: [{ type: 'text', text: 'The reviewer may dispatch read-only parallel tasks only.' }], details: { isError: true } }
       const writers = tasks.filter(task => !task.readOnly)
       if (writers.length > 1) {
         const paths = writers.flatMap(task => task.files ?? []).map(path => resolve(ctx.cwd, path))
@@ -658,9 +654,8 @@ blockers and evidence to the caller. Do not delegate.`,
     const head = getCurrentSystemMessage(event.messages)
     if (!head) return
     const sections = head.sections ??= {}
-    if (!current.executing || current.command) {
+    if (current.reviewing || current.command) {
       const visible = current.command ? new Set(['bash', handoff]) : new Set(inspectionTools)
-      if (current.mode === 'auto' && current.simple) visible.delete(parallelTool)
       head.toolsAdded = head.toolsAdded?.filter(tool => visible.has(tool.name))
       if (sections.tools) {
         sections.tools = sections.tools.split('\n').filter(line => {
@@ -674,7 +669,7 @@ blockers and evidence to the caller. Do not delegate.`,
           .flatMap(tool => (tool.promptGuidelines ?? []).map(rule => '- ' + rule.trim())))
         sections.rules = sections.rules.split('\n').filter(line => !hiddenRules.has(line)).join('\n')
       }
-      if (sections.codemode) sections.codemode = 'Use Codemode only for inspection with available read-only tools.'
+      if (current.reviewing && sections.codemode) sections.codemode = 'Use Codemode only for inspection with available read-only tools.'
     }
     // Put role-dependent sections and declarations after the common prefix.
     const { tools, rules, codemode, ...stable } = sections
@@ -718,24 +713,21 @@ blockers and evidence to the caller. Do not delegate.`,
     const safeBash = event.toolName === 'bash' && readOnlyBash(event.input.command)
     const safeBatch = event.toolName === 'ctx_batch_execute' && readOnlyBatchExecution(event.input)
     if (safeBash || safeBatch) readOnlyCalls.add(event.toolCallId)
-    if ((current.reviewing || !current.executing) && event.toolName === 'bash' && !safeBash) {
+    if (current.reviewing && !inspectionTools.has(event.toolName)) {
+      return block('The reviewer may only use read-only inspection tools.')
+    }
+    if (current.reviewing && event.toolName === 'bash' && !safeBash) {
       return block('Bash is read-only inspection on this route. Use one approved inspection command; do not chain commands or change Git state.')
     }
     if (current.executing) return
-    if (current.mode === 'auto' && current.simple && event.toolName === parallelTool) {
-      return block('Keep simple inspections local. Use a single read-only check.')
-    }
     if (event.toolName === handoff && current.attempts >= maxAttempts) {
       return block('Execution limit reached. Summarize progress and remaining blockers.')
     }
     if (event.toolName === handoff && recovery.stalls >= 2 && recovery.plans.has(normalizeReport(event.input.report ?? ''))) {
       return block('Execution stalled. Provide a materially different approach or report the blocker.')
     }
-    if (event.toolName === 'ctx_batch_execute' && !safeBatch) {
+    if (current.reviewing && event.toolName === 'ctx_batch_execute' && !safeBatch) {
       return block('Only up to five approved read-only inspection commands may be batched.')
-    }
-    if (!inspectionTools.has(event.toolName)) {
-      return block('Planner is read-only. Delegate execution via ' + handoff)
     }
   })
 
@@ -759,7 +751,7 @@ blockers and evidence to the caller. Do not delegate.`,
       }
     }
     if (readOnlyCalls.delete(event.toolCallId)) {
-      if (!current.executing && event.toolName === 'ctx_batch_execute') {
+      if (current.reviewing && event.toolName === 'ctx_batch_execute') {
         const text = event.content.map(part => part.text ?? '').join('\n')
         const suffix = '\n[batch output truncated]'
         if (text.length > 16000) return {
