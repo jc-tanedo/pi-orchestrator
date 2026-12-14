@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdtempSync, readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -16,7 +16,7 @@ function session(t, script = [], options = {}) {
   const home = options.home ?? mkdtempSync(join(tmpdir(), 'orchestrator-test-'))
   const child = spawn('pi', [
     '--mode', 'rpc', '--no-session', '--tools', '+codemode', '-ne',
-    '-e', 'builtin:codemode', '-e', resolve('index.js'), '-e', resolve('test/models.js'),
+    '-e', 'builtin:codemode', ...(options.beforeExtensions ?? []).flatMap(ext => ['-e', ext]), '-e', resolve('index.js'), '-e', resolve('test/models.js'),
   ], {
     cwd: home,
     timeout: 20000,
@@ -375,4 +375,35 @@ test('stats report plan/execute phases and switching to direct model restores no
   assert(!payload.tools.includes('request_plan_review'))
   assert.doesNotMatch(payload.system, /exit_plan_mode/)
   assert.equal(direct.find(m => m.toolName === 'write').isError, false)
+})
+
+test('protocol prompt survives when an earlier extension forces systemPrompt in before_agent_start', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'orchestrator-forced-'))
+  const forcer = join(home, 'force-prompt.js')
+  writeFileSync(forcer, `export default function forcePrompt(pi) {
+  pi.on('before_agent_start', event => ({
+    systemPrompt: \`\${event.systemPrompt}\\n\\n<earlier_ext>hello</earlier_ext>\`,
+  }))
+}
+`)
+  const rpc = session(t, [exitPlan, null, null, null], { home, beforeExtensions: [forcer] })
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+
+  const messages = await rpc('prompt', { message: 'Edit file' })
+  const payloads = assistantPayloads(messages)
+  assert.match(payloads[0].system, /<earlier_ext>hello<\/earlier_ext>/)
+  assert.match(payloads[0].system, /<orchestrator>/)
+  assert.match(payloads[0].system, /strictly read-only/i)
+  assert.equal(payloads[0].system, payloads[1].system)
+  assert.equal((payloads[0].system.match(/<orchestrator>/g) ?? []).length, 1)
+
+  const secondMsgs = await rpc('prompt', { message: 'Follow-up' })
+  const second = assistantPayloads(secondMsgs)[0]
+  assert.equal((second.system.match(/<orchestrator>/g) ?? []).length, 1)
+
+  await rpc('set_model', { provider: 'litellm', modelId: 'chatgpt/gpt-6.2-sol' })
+  const directMsgs = await rpc('prompt', { message: 'Direct question' })
+  const direct = assistantPayloads(directMsgs)[0]
+  assert.match(direct.system, /<earlier_ext>hello<\/earlier_ext>/)
+  assert.doesNotMatch(direct.system, /<orchestrator>/)
 })

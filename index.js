@@ -137,13 +137,22 @@ export default function orchestrator(pi) {
 
   pi.on('before_agent_start', (event, ctx) => {
     const active = pi.getActiveTools()
+    const sections = event.systemPromptOptions?.sections
     if (!selected(ctx)) {
       pi.setActiveTools(active.filter(name => name !== EXIT_PLAN_TOOL && name !== REVIEW_TOOL))
-      delete event.systemPromptOptions.sections.orchestrator
+      if (sections) delete sections.orchestrator
       return
     }
     pi.setActiveTools([...new Set([...active, EXIT_PLAN_TOOL, REVIEW_TOOL])])
-    event.systemPromptOptions.sections.orchestrator = PROTOCOL_PROMPT
+    if (sections) sections.orchestrator = PROTOCOL_PROMPT
+    const forced = event.systemPromptOptions?.forceSystemPrompt
+    if (typeof forced === 'string') {
+      const block = `<orchestrator>\n${PROTOCOL_PROMPT}\n</orchestrator>`
+      if (!forced.includes(block)) {
+        const trimmed = forced.trimEnd()
+        return { systemPrompt: trimmed ? `${trimmed}\n\n${block}` : block }
+      }
+    }
   })
 
   pi.on('tool_call', (event, ctx) => {

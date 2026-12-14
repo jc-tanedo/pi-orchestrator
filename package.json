@@ -1,6 +1,6 @@
 {
   "name": "pi-orchestrator",
-  "version": "0.2.0-experimental.11",
+  "version": "0.2.0-experimental.12",
   "private": true,
   "type": "module",
   "keywords": ["pi-package"],
