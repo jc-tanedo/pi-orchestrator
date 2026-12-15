@@ -1,6 +1,6 @@
 <p align="center"><img src="assets/orchestrator-banner.svg" alt="Pi Orchestrator: one model plans with editing tools blocked, and another executes and replies directly." width="100%"></p>
 
-<p align="center"><sub>Inspired by Gemini Orchestrator.</sub></p>
+<p align="center"><sub>Inspired by Gemini Orchestrator · Built using a mix of ChatGPT and Gemini.</sub></p>
 
 In [Pi](https://pi.dev/), an orchestrator virtual model splits each coding turn into two phases: a stronger **planner** designs and adapts the approach while editing tools are blocked, and a faster **executor** implements, verifies, and answers you directly—handing back only on blockers or repeated failures.
 
