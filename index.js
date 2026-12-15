@@ -1,12 +1,16 @@
 import { Type } from 'typebox'
 import { directModels, registerCustomPairs } from './custom-pairs.js'
 import {
+  DEFAULT_STALL_LIMIT,
+  EXECUTOR_EFFORTS,
   EXIT_PLAN_TOOL,
   INITIAL_STATE,
   PROTOCOL_PROMPT,
   REVIEW_TOOL,
   STALL_CUSTOM_TYPE,
   blockReason,
+  capThinkingLevel,
+  exitPlanEffort,
   isStallRound,
   isStandaloneHandoff,
   isToolFailure,
@@ -78,13 +82,24 @@ function versionedFamily(snapshot, sourceProvider, family) {
 
 const shortModelLabel = key => key.split('/').filter(Boolean).at(-1) ?? key
 
-function parseAttemptLimit(value) {
+function parsePositiveLimit(value) {
   const normalized = value.trim().toLowerCase()
   if (normalized === 'unlimited') return Infinity
   if (!/^[1-9]\d*$/.test(normalized)) return undefined
   const limit = Number(normalized)
   return Number.isSafeInteger(limit) ? limit : undefined
 }
+
+function readLimitEnv(name, fallback) {
+  const raw = process.env[name]?.trim()
+  if (!raw) return fallback
+  const parsed = parsePositiveLimit(raw)
+  if (parsed !== undefined) return parsed
+  console.warn(`Ignoring invalid ${name}; expected a positive integer or "unlimited".`)
+  return fallback
+}
+
+const formatLimit = limit => (limit === Infinity ? 'unlimited' : String(limit))
 
 function latestBranchState(ctx) {
   return ctx.sessionManager.getBranch().findLast(
@@ -112,16 +127,8 @@ function hasUnprocessedRound(ctx) {
 }
 
 export default function orchestrator(pi) {
-  let maxAttempts = Infinity
-  const configuredAttemptLimit = process.env.PI_ORCHESTRATOR_MAX_ATTEMPTS?.trim()
-  if (configuredAttemptLimit) {
-    const configuredLimit = parseAttemptLimit(configuredAttemptLimit)
-    if (configuredLimit === undefined) {
-      console.warn('Ignoring invalid PI_ORCHESTRATOR_MAX_ATTEMPTS; expected a positive integer or "unlimited".')
-    } else {
-      maxAttempts = configuredLimit
-    }
-  }
+  let maxAttempts = readLimitEnv('PI_ORCHESTRATOR_MAX_ATTEMPTS', Infinity)
+  let stallLimit = readLimitEnv('PI_ORCHESTRATOR_STALL_LIMIT', DEFAULT_STALL_LIMIT)
 
   const stats = createStats()
   const policyDenials = new Set()
@@ -147,7 +154,15 @@ export default function orchestrator(pi) {
     exposure: 'model-only',
     executionMode: 'sequential',
     description: 'Planner only: call alone with a self-contained plan to hand execution to the executor.',
-    parameters: Type.Object({ plan: Type.String({ minLength: 1 }) }),
+    parameters: Type.Object({
+      plan: Type.String({ minLength: 1 }),
+      effort: Type.Optional(Type.Union(
+        EXECUTOR_EFFORTS.map(level => Type.Literal(level)),
+        {
+          description: 'Optional executor reasoning effort (capped at the selected thinking level): low for mechanical edits/git/routine checks, medium for standard multi-file work/TDD, high for complex debugging, tricky invariants, or post-stall retries.',
+        },
+      )),
+    }),
     async execute(_id, _params, _signal, _onUpdate, ctx) {
       if (isStandaloneHandoff(latestAssistant(ctx)?.content) !== true) {
         return { content: [{ type: 'text', text: 'Handoff tools must be the only tool call in an assistant response.' }], details: {}, isError: true }
@@ -229,13 +244,14 @@ export default function orchestrator(pi) {
   pi.on('turn_end', (event, ctx) => {
     if (!selected(ctx) || event.outcome !== 'completed') return
     const handoff = isStandaloneHandoff(latestAssistant(ctx)?.content)
-    if (!isStallRound(branchState(ctx), event.toolResults, policyDenials, handoff)) return
+    if (!isStallRound(branchState(ctx), event.toolResults, policyDenials, handoff, stallLimit)) return
+    const rounds = stallLimit === 1 ? '1 executor tool round' : `${stallLimit} consecutive executor tool rounds`
     return {
       entries: [...event.entries, {
         type: 'custom_message',
         customType: STALL_CUSTOM_TYPE,
         display: false,
-        content: '[plan review]\nTwo consecutive executor tool rounds failed. Review the errors above, compare against the plan, and either call exit_plan_mode with a revised plan or ask the user for a decision.',
+        content: `[plan review]\n${rounds} failed. Review the errors above, compare against the plan, and either call exit_plan_mode with a revised plan or ask the user for a decision.`,
       }],
       continue: true,
     }
@@ -304,7 +320,10 @@ export default function orchestrator(pi) {
                 ? request.messages.slice(last + 1).filter(message => message.role === 'toolResult')
                 : []
               const handoff = isStandaloneHandoff(assistant?.content)
-              state = nextState(base, results, policyDenials, handoff)
+              state = nextState(base, results, policyDenials, handoff, {
+                stallLimit,
+                executorEffort: exitPlanEffort(assistant?.content),
+              })
               const expectedTool = base.phase === 'plan' ? EXIT_PLAN_TOOL : REVIEW_TOOL
               handoffAccepted = Boolean(handoff && results.some(result => result.toolName === expectedTool
                 && !result.isError && !policyDenials.has(result.toolCallId)))
@@ -320,7 +339,10 @@ export default function orchestrator(pi) {
           if (handoffAccepted) stats.handoff()
           const statsKey = (virtualProvider === 'orchestrator' ? id : `${virtualProvider}/${id}`) + '/' + request.thinkingLevel
           stats.route(statsKey, state.phase, newRequest)
-          const thinkingLevel = efforts ? (state.phase === 'execute' ? efforts.executor : efforts.planner) : request.thinkingLevel
+          const baseExecutorEffort = efforts ? efforts.executor : request.thinkingLevel
+          const thinkingLevel = state.phase === 'execute'
+            ? capThinkingLevel(state.executorEffort, baseExecutorEffort)
+            : (efforts ? efforts.planner : request.thinkingLevel)
           return { model, thinkingLevel, state }
         },
       })
@@ -354,23 +376,41 @@ export default function orchestrator(pi) {
     },
   })
 
-  pi.registerCommand('orchestrator-limit', {
-    description: 'Set the maximum planner-to-executor handoffs per user request',
-    async handler(args, ctx) {
-      const input = args.trim()
-      if (!input) {
-        ctx.ui.notify('Maximum planner-to-executor handoffs: ' + (maxAttempts === Infinity ? 'unlimited' : maxAttempts) + '. Use /orchestrator-limit <positive integer|unlimited>.', 'info')
-        return
-      }
-      const limit = parseAttemptLimit(input)
-      if (limit === undefined) {
-        ctx.ui.notify('Choose a positive whole number or unlimited; the current limit is unchanged.', 'error')
-        return
-      }
-      maxAttempts = limit
-      ctx.ui.notify('Maximum planner-to-executor handoffs: ' + (maxAttempts === Infinity ? 'unlimited' : maxAttempts), 'info')
-    },
-  })
+  function registerLimitCommand(name, description, label, get, set) {
+    pi.registerCommand(name, {
+      description,
+      async handler(args, ctx) {
+        const input = args.trim()
+        if (!input) {
+          ctx.ui.notify(`${label}: ${formatLimit(get())}. Use /${name} <positive integer|unlimited>.`, 'info')
+          return
+        }
+        const limit = parsePositiveLimit(input)
+        if (limit === undefined) {
+          ctx.ui.notify('Choose a positive whole number or unlimited; the current limit is unchanged.', 'error')
+          return
+        }
+        set(limit)
+        ctx.ui.notify(`${label}: ${formatLimit(limit)}`, 'info')
+      },
+    })
+  }
+
+  registerLimitCommand(
+    'orchestrator-limit',
+    'Set the maximum planner-to-executor handoffs per user request',
+    'Maximum planner-to-executor handoffs',
+    () => maxAttempts,
+    limit => { maxAttempts = limit },
+  )
+
+  registerLimitCommand(
+    'orchestrator-stall-limit',
+    'Set consecutive executor tool failures before returning to plan mode',
+    'Consecutive executor failures before plan review',
+    () => stallLimit,
+    limit => { stallLimit = limit },
+  )
 
   const sourceProviders = [...new Set(presetGroups.map(group => group.sourceProvider))]
   const formatSnapshotSummary = snapshot => {

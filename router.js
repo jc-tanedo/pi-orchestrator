@@ -1,8 +1,12 @@
 export const EXIT_PLAN_TOOL = 'exit_plan_mode'
 export const REVIEW_TOOL = 'request_plan_review'
 export const STALL_CUSTOM_TYPE = 'orchestrator-plan-review'
+export const DEFAULT_STALL_LIMIT = 5
+export const EXECUTOR_EFFORTS = Object.freeze(['low', 'medium', 'high'])
 export const INITIAL_STATE = Object.freeze({ phase: 'plan', failures: 0, handoffs: 0 })
 export const EDIT_TOOLS = new Set(['edit', 'write', 'apply_patch'])
+const THINKING_LEVEL_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+const normalizeExecutorEffort = value => (EXECUTOR_EFFORTS.includes(value) ? value : undefined)
 
 export const PROTOCOL_PROMPT = `Two-phase orchestration: Plan mode runs on the planner model; Execute mode runs on the executor model.
 
@@ -12,9 +16,10 @@ Every new user message and every [plan review] hand-back starts in Plan mode.
   - Trivial, well-scoped, or already-agreed tasks (e.g. "go ahead", applying a proposed edit, committing/pushing, running a routine or multi-command verification/audit check): do not re-read files already in context, investigate, or run pre-checks—call exit_plan_mode alone on your first step with a 1-2 sentence plan.
   - Complex or multi-file work: inspect only what is needed to decide the approach, resolve ambiguity with the user, then call exit_plan_mode alone with a self-contained plan (target files and symbols, exact changes, simple fail-fast verification commands with expected outcomes, pitfalls, and a "Re-plan if:" list). Leave routine read-only checks, red-green/TDD test runs, and verification to Execute mode, and do not pass scripts or state across the handoff via codemode store/load.
   - On [plan review]: compare observed progress against the plan and any new user input, then call exit_plan_mode with remaining or revised steps, or answer directly if complete and verified.
+  - When calling exit_plan_mode, optionally set effort (capped at the user's selected thinking level): low for mechanical edits, git/release ops, or routine checks; medium for standard multi-file work or red-green TDD; high for complex debugging, tricky invariants, or post-stall retries.
 - Execute mode: Carry out the plan, run verification (using fail-fast commands with && or set -o pipefail for pipelines), and reply directly to the user when finished. If you use read-only review delegates, run at most one focused review pass unless a blocking defect requires re-checking; do not chase speculative edge cases.
   - Do not call exit_plan_mode in Execute mode.
-  - Call request_plan_review alone only when blocked, missing a design decision, or hitting a "Re-plan if:" trigger (two consecutive failing tool rounds also return to Plan mode).
+  - Call request_plan_review alone only when blocked, missing a design decision, or hitting a "Re-plan if:" trigger (repeated consecutive failing tool rounds also return to Plan mode).
 
 Speak as one assistant; do not announce internal role switches unless asked.`
 
@@ -60,27 +65,48 @@ function effectiveResults(results, standaloneHandoff) {
     : results
 }
 
-export function isStallRound(state, results, policyDenials, standaloneHandoff = true) {
+/** Extract a valid optional executor effort from an assistant's exit_plan_mode tool call. */
+export function exitPlanEffort(content) {
+  const call = content?.find(part => part.type === 'toolCall' && part.name === EXIT_PLAN_TOOL)
+  return normalizeExecutorEffort(call?.arguments?.effort)
+}
+
+/** Cap a requested thinking level so it never exceeds the user-selected ceiling. */
+export function capThinkingLevel(requested, cap) {
+  const requestedIndex = THINKING_LEVEL_ORDER.indexOf(requested)
+  if (requestedIndex === -1) return cap
+  const capIndex = THINKING_LEVEL_ORDER.indexOf(cap)
+  if (capIndex === -1) return requested
+  return requestedIndex <= capIndex ? requested : cap
+}
+
+export function isStallRound(state, results, policyDenials, standaloneHandoff = true, stallLimit = DEFAULT_STALL_LIMIT) {
   const effective = effectiveResults(results, standaloneHandoff)
   return state.phase === 'execute'
     && !succeededTool(effective, REVIEW_TOOL, policyDenials)
     && effective.some(result => isToolFailure(result, policyDenials))
-    && state.failures + 1 >= 2
+    && state.failures + 1 >= stallLimit
 }
 
-export function nextState(state, results, policyDenials, standaloneHandoff = true) {
+export function nextState(state, results, policyDenials, standaloneHandoff = true, options = {}) {
+  const { stallLimit = DEFAULT_STALL_LIMIT, executorEffort } = options
   const effective = effectiveResults(results, standaloneHandoff)
   if (state.phase === 'plan') {
-    return succeededTool(effective, EXIT_PLAN_TOOL, policyDenials)
-      ? { phase: 'execute', failures: 0, handoffs: state.handoffs + 1 }
-      : state
+    if (!succeededTool(effective, EXIT_PLAN_TOOL, policyDenials)) return state
+    const effort = normalizeExecutorEffort(executorEffort)
+    return {
+      phase: 'execute',
+      failures: 0,
+      handoffs: state.handoffs + 1,
+      ...(effort ? { executorEffort: effort } : {}),
+    }
   }
   if (succeededTool(effective, REVIEW_TOOL, policyDenials)) {
     return { phase: 'plan', failures: 0, handoffs: state.handoffs }
   }
   if (effective.some(result => isToolFailure(result, policyDenials))) {
     const failures = state.failures + 1
-    return failures >= 2
+    return failures >= stallLimit
       ? { phase: 'plan', failures: 0, handoffs: state.handoffs }
       : { ...state, failures }
   }

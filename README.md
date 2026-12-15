@@ -37,21 +37,21 @@ Every genuine user turn starts in **Plan mode** on the planner model and moves t
 flowchart LR
   U["User turn"] --> P["Plan mode (Planner)"]
   P -->|"Pure question"| A["Reply directly"]
-  P -->|"exit_plan_mode(plan)"| E["Execute mode (Executor)"]
+  P -->|"exit_plan_mode(plan, effort?)"| E["Execute mode (Executor)"]
   E -->|"Verified completion"| A
-  E -->|"request_plan_review or 2 failed tool rounds"| P
+  E -->|"request_plan_review or 5 failed tool rounds"| P
 ```
 
 | Phase | Model | Tool access & behavior |
 | --- | --- | --- |
-| **Plan mode** | Planner | Answers questions directly. Blocks `edit`, `write`, `apply_patch` (including nested `codemode` calls) and `request_plan_review`; allows observational tools (`read`, `grep`, `find`, `ls`, `bash`, `codemode`, `ctx_execute`). Calls `exit_plan_mode` alone when ready to execute. |
-| **Execute mode** | Executor | Implements the plan, verifies the outcome, and replies directly to the user. Blocks `exit_plan_mode`. Calls `request_plan_review` alone on blockers, missing decisions, or `"Re-plan if:"` triggers; two consecutive failing tool rounds automatically inject `[plan review]` and return to Plan mode. |
+| **Plan mode** | Planner | Answers questions directly. Blocks `edit`, `write`, `apply_patch` (including nested `codemode` calls) and `request_plan_review`; allows observational tools (`read`, `grep`, `find`, `ls`, `bash`, `codemode`, `ctx_execute`). Calls `exit_plan_mode` alone when ready to execute (with an optional `effort` hint for the executor). |
+| **Execute mode** | Executor | Implements the plan, verifies the outcome, and replies directly to the user. Blocks `exit_plan_mode`. Calls `request_plan_review` alone on blockers, missing decisions, or `"Re-plan if:"` triggers; repeated consecutive failing tool rounds (default `5`, configurable via `/orchestrator-stall-limit`) automatically inject `[plan review]` and return to Plan mode. |
 
 Key design choices:
 
 - **Unconditional edit gate (no keyword heuristics):** Plan mode always blocks editing tools regardless of prompt wording, while scaling plan depth to task size—1–2 sentences immediately for trivial or already-agreed edits, or a self-contained spec (target files/symbols, exact changes, verification commands, pitfalls, and `"Re-plan if:"` triggers) after read-only investigation for complex work.
 - **Cache-stable prompt & tool loadout:** The protocol prompt section and active tool declarations (`exit_plan_mode` and `request_plan_review`) are attached once in `before_agent_start` and remain static across Plan and Execute turns so provider prompt prefixes stay cacheable.
-- **Branch-persisted state:** Routing state `{ phase, failures, handoffs }` is stored on Pi's session branch (`pi.virtual-model-state`), preserving phase across `/tree` navigation, mid-request pair switches, and automated ACP delegate notifications (`billion-context:delegate-notification` or `[acp_delegate ...]` envelopes).
+- **Branch-persisted state:** Routing state `{ phase, failures, handoffs, executorEffort? }` is stored on Pi's session branch (`pi.virtual-model-state`), preserving phase and active executor effort across `/tree` navigation, mid-request pair switches, and automated ACP delegate notifications (`billion-context:delegate-notification` or `[acp_delegate ...]` envelopes).
 
 ### Codebase overview
 
@@ -98,17 +98,23 @@ Built-in pairs select the newest matching stable model version from their backin
 Run `/orchestrator-create`, choose a planner and an executor from available direct models, and enter a name such as `My Team` to select `orchestrator/my-team` in `/model`. Custom pairs save exact `provider/model` IDs in `orchestrator-pairs/` under Pi's agent directory and can mix providers or repeat the same model. Use `/orchestrator-pairs` to inspect or update saved pairs.
 
 <details>
-<summary>Reasoning effort for same-model pairs (Astra / Astra, Fable / Fable, Opus / Opus)</summary>
+<summary>Reasoning effort and planner-dictated executor effort</summary>
 
-For built-in same-model pairs (`astra-astra`, `fable-fable`, `opus-opus`), Pi's thinking level selects preset effort pairs:
+When calling `exit_plan_mode`, the planner can optionally pass `effort` (`low`, `medium`, or `high`) to tune executor reasoning effort per handoff:
 
-| Pi effort | Plan mode | Execute mode |
+- **`low`:** Mechanical edits already spelled out in the plan, git/release commands, routine status/config checks, or predefined verification.
+- **`medium`:** Standard multi-file implementation, refactors, red-green TDD cycles, or straightforward debugging.
+- **`high`:** Complex or open-ended debugging, tricky invariants/state machines/binary formats, or retrying after a stall or `[plan review]`.
+
+Requested executor effort is always **capped at your selected Pi thinking level** (and falls back to it when omitted). For built-in same-model pairs (`astra-astra`, `fable-fable`, `opus-opus`), Pi's thinking level selects the planner/executor preset before capping:
+
+| Pi effort | Plan mode | Execute mode (cap) |
 | --- | --- | --- |
 | Low | `high` | `low` |
 | Medium | `xhigh` | `medium` |
 | High | `max` | `high` |
 
-For mixed pairs and custom pairs, the selected thinking level applies to both roles.
+For mixed pairs and custom pairs, the selected thinking level acts as both the planner effort and the executor effort cap.
 
 </details>
 
@@ -119,9 +125,11 @@ For mixed pairs and custom pairs, the selected thinking level applies to both ro
 | `/orchestrator-create` | Choose two direct models and name a custom pair. |
 | `/orchestrator-pairs` | List and edit saved custom pairs. |
 | `/orchestrator-limit` | Show or set the maximum planner-to-executor handoffs per user request (`<N>` or `unlimited`). |
+| `/orchestrator-stall-limit` | Show or set consecutive executor tool failures before returning to Plan mode (`<N>` or `unlimited`, default `5`). |
 | `/orchestrator-stats` | Show timing, calls, handoffs, blocks, errors, and cache share by pair/thinking level and phase (`json` for raw output). |
 | `/orchestrator-refresh` | Refresh orchestrator model versions from configured providers (`litellm`, `openai-codex`, `anthropic`). |
 | `PI_ORCHESTRATOR_MAX_ATTEMPTS` | Optional environment variable setting the default per-request handoff cap (positive integer or `unlimited`, default `unlimited`). |
+| `PI_ORCHESTRATOR_STALL_LIMIT` | Optional environment variable setting the default consecutive-failure stall threshold (positive integer or `unlimited`, default `5`). |
 
 ## Troubleshooting
 

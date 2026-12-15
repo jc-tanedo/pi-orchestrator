@@ -7,13 +7,13 @@
 All routing state is pure and stored on Pi's session branch via `pi.virtual-model-state` entries (`router.js`):
 
 ```text
-{ phase: 'plan' | 'execute', failures: number, handoffs: number }
+{ phase: 'plan' | 'execute', failures: number, handoffs: number, executorEffort?: 'low' | 'medium' | 'high' }
 ```
 
 - **New user turns:** Every genuine user message starts in `plan` mode (`INITIAL_STATE`), resetting per-request policy denial tracking. Automated ACP delegate notifications (`billion-context:delegate-notification` or `[acp_delegate ...]` system envelopes) continue the active phase rather than resetting to `plan`.
-- **Plan → Execute (`exit_plan_mode`):** Available only in `plan` mode and must be the assistant response's only tool call. Increments `handoffs` (enforced against `/orchestrator-limit` / `PI_ORCHESTRATOR_MAX_ATTEMPTS`, defaulting to `unlimited`) and switches `phase` to `'execute'`.
+- **Plan → Execute (`exit_plan_mode`):** Available only in `plan` mode and must be the assistant response's only tool call. Increments `handoffs` (enforced against `/orchestrator-limit` / `PI_ORCHESTRATOR_MAX_ATTEMPTS`, defaulting to `unlimited`) and switches `phase` to `'execute'`. Optional `effort` (`'low' | 'medium' | 'high'`) is stored as `executorEffort` while executing and capped by `capThinkingLevel` against the pair's executor ceiling (`request.thinkingLevel`, or the preset executor effort on same-model pairs).
 - **Execute → User (normal completion):** The executor implements the plan, verifies it, and answers the user directly without an extra post-hoc review turn.
-- **Execute → Plan (`request_plan_review` or stall):** The executor calls `request_plan_review` with a `[plan review]` report when hitting a blocker, missing decision, or `"Re-plan if:"` condition; this handoff must be the response's only tool call. Two consecutive failing executor tool rounds also inject a `[plan review]` custom message (`orchestrator-plan-review`) in `turn_end` and return `phase` to `'plan'`. Any non-denied succeeding tool round resets `failures` to `0`.
+- **Execute → Plan (`request_plan_review` or stall):** The executor calls `request_plan_review` with a `[plan review]` report when hitting a blocker, missing decision, or `"Re-plan if:"` condition; this handoff must be the response's only tool call. Repeated consecutive failing executor tool rounds (default `5`, configured via `/orchestrator-stall-limit` or `PI_ORCHESTRATOR_STALL_LIMIT`) also inject a `[plan review]` custom message (`orchestrator-plan-review`) in `turn_end` and return `phase` to `'plan'`. Both transitions clear `executorEffort`, and any non-denied succeeding tool round resets `failures` to `0`.
 
 ## Tool access and prompt stability
 
@@ -31,7 +31,7 @@ All routing state is pure and stored on Pi's session branch via `pi.virtual-mode
 
 | File | Responsibility |
 | --- | --- |
-| `router.js` | Two-phase state transitions, static protocol prompt, plan-mode edit gate, failure/stall helpers, and ACP delegate-notice detection. |
+| `router.js` | Two-phase state transitions, static protocol prompt, plan-mode edit gate, effort capping, failure/stall helpers, and ACP delegate-notice detection. |
 | `index.js` | Pi extension registration: `exit_plan_mode`, `request_plan_review`, virtual model pairs, branch state lookup, hooks, and slash commands. |
 | `custom-pairs.js` | Persistent custom pairs in `<agentDir>/orchestrator-pairs/` plus `/orchestrator-create` and `/orchestrator-pairs`. |
 | `stats.js` | In-memory request and session metrics (`plan` / `execute` phases and JSON/text reporting). |

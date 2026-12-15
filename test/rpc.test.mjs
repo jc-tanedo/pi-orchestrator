@@ -42,6 +42,7 @@ function session(t, script = [], options = {}) {
       PI_CODING_AGENT_DIR: join(home, 'agent'),
       PI_SKIP_VERSION_CHECK: '1',
       ...(options.maxAttempts === undefined ? {} : { PI_ORCHESTRATOR_MAX_ATTEMPTS: String(options.maxAttempts) }),
+      ...(options.stallLimit === undefined ? {} : { PI_ORCHESTRATOR_STALL_LIMIT: String(options.stallLimit) }),
     },
   })
   const childFinished = new Promise(resolveFinished => {
@@ -243,19 +244,19 @@ test('executor is blocked from calling exit_plan_mode and policy denial does not
   assert.deepEqual(replies.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna', 'luna'])
 })
 
-test('stall guard allows one failed round, resets on success, and hands back on two consecutive failures', async t => {
+test('stall guard resets on success and hands back after five consecutive failures by default', async t => {
   const failRead = { name: 'read', args: { path: 'missing.txt' } }
-  const rpc = session(t, [exitPlan, failRead, check, failRead, failRead, null])
+  const rpc = session(t, [exitPlan, failRead, failRead, failRead, failRead, check, failRead, failRead, failRead, failRead, failRead, null])
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   const messages = await rpc('prompt', { message: 'Fix file' })
   const replies = messages.filter(m => m.role === 'assistant')
   assert.deepEqual(
     replies.map(m => m.model.split('-').at(-1)),
-    ['astra', 'luna', 'luna', 'luna', 'luna', 'astra'],
+    ['astra', ...Array(10).fill('luna'), 'astra'],
   )
   const lastUser = JSON.parse(replies.at(-1).content[0].text).user.at(-1)
   assert.match(lastUser, /\[plan review\]/)
-  assert.match(lastUser, /Two consecutive executor tool rounds failed/)
+  assert.match(lastUser, /5 consecutive executor tool rounds failed/)
 })
 
 test('real user steering resets to plan mode while ACP delegate notices preserve active execute phase', async t => {
@@ -768,4 +769,82 @@ test('custom pairs exclude all orchestrator virtual providers and reserve built-
   })
   await rpc('prompt', { message: '/orchestrator-create' })
   assert.equal(notices.some(msg => msg.includes('already in use')), true)
+})
+
+test('stall limits work via env var and /orchestrator-stall-limit command', async t => {
+  const failRead = { name: 'read', args: { path: 'missing.txt' } }
+
+  const envRpc = session(t, [exitPlan, failRead, failRead, null], { stallLimit: 2 })
+  await envRpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const envReplies = (await envRpc('prompt', { message: 'Fix file' })).filter(m => m.role === 'assistant')
+  assert.deepEqual(envReplies.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna', 'astra'])
+  assert.match(JSON.parse(envReplies.at(-1).content[0].text).user.at(-1), /2 consecutive executor tool rounds failed/)
+
+  const invalidEnvRpc = session(t, [exitPlan, failRead, failRead, { answer: 'Recovered.' }], { stallLimit: 'invalid' })
+  await invalidEnvRpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const invalidEnvReplies = (await invalidEnvRpc('prompt', { message: 'Recover' })).filter(m => m.role === 'assistant')
+  assert.deepEqual(invalidEnvReplies.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna', 'luna'])
+
+  const notices = []
+  const cmdRpc = session(t, [
+    exitPlan, failRead, failRead, null,
+    exitPlan, failRead, failRead, failRead, { answer: 'Done.' },
+  ], { notify: msg => notices.push(msg) })
+  await cmdRpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  await cmdRpc('prompt', { message: '/orchestrator-stall-limit' })
+  assert.match(notices.at(-1), /\b5\b/)
+
+  await cmdRpc('prompt', { message: '/orchestrator-stall-limit 2' })
+  const atTwoReplies = (await cmdRpc('prompt', { message: 'Stall at two' })).filter(m => m.role === 'assistant')
+  assert.deepEqual(atTwoReplies.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna', 'astra'])
+  assert.match(JSON.parse(atTwoReplies.at(-1).content[0].text).user.at(-1), /2 consecutive executor tool rounds failed/)
+
+  await cmdRpc('prompt', { message: '/orchestrator-stall-limit invalid' })
+  assert.match(notices.at(-1), /positive whole number or unlimited/i)
+  await cmdRpc('prompt', { message: '/orchestrator-stall-limit' })
+  assert.match(notices.at(-1), /\b2\b/)
+
+  await cmdRpc('prompt', { message: '/orchestrator-stall-limit unlimited' })
+  const unlimReplies = (await cmdRpc('prompt', { message: 'Never stall' })).filter(m => m.role === 'assistant')
+  assert.deepEqual(unlimReplies.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna', 'luna', 'luna'])
+})
+
+test('planner exit_plan_mode effort controls executor thinking level capped at selected level', async t => {
+  const failRead = { name: 'read', args: { path: 'missing.txt' } }
+  const exitPlanWith = effort => ({ name: 'exit_plan_mode', args: { plan: 'Implement step.', effort } })
+
+  const rpc = session(t, [
+    exitPlanWith('low'), failRead, check, reviewPlan, exitPlanWith('medium'), null,
+    exitPlan, null,
+    exitPlanWith('high'), null,
+    exitPlanWith('low'), null,
+  ])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  await rpc('set_thinking_level', { level: 'high' })
+
+  const p1 = assistantPayloads(await rpc('prompt', { message: 'Multi-step work' }))
+  assert.deepEqual(p1.map(p => p.model.split('-').at(-1)), ['astra', 'luna', 'luna', 'luna', 'astra', 'luna'])
+  assert.deepEqual(p1.map(p => p.effort), ['high', 'low', 'low', 'low', 'high', 'medium'])
+
+  const p2 = assistantPayloads(await rpc('prompt', { message: 'New task without explicit effort' }))
+  assert.deepEqual(p2.map(p => p.effort), ['high', 'high'])
+
+  await rpc('set_thinking_level', { level: 'medium' })
+  const p3 = assistantPayloads(await rpc('prompt', { message: 'Capped high to medium' }))
+  assert.deepEqual(p3.map(p => p.effort), ['medium', 'medium'])
+
+  const p4 = assistantPayloads(await rpc('prompt', { message: 'Lower than cap stays low' }))
+  assert.deepEqual(p4.map(p => p.effort), ['medium', 'low'])
+
+  const astraHighRpc = session(t, [exitPlanWith('low'), null])
+  await astraHighRpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
+  await astraHighRpc('set_thinking_level', { level: 'high' })
+  const sameHigh = assistantPayloads(await astraHighRpc('prompt', { message: 'Same model high -> low' }))
+  assert.deepEqual(sameHigh.map(p => p.effort), ['max', 'low'])
+
+  const astraMedRpc = session(t, [exitPlanWith('high'), null])
+  await astraMedRpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
+  await astraMedRpc('set_thinking_level', { level: 'medium' })
+  const sameMed = assistantPayloads(await astraMedRpc('prompt', { message: 'Same model medium capped' }))
+  assert.deepEqual(sameMed.map(p => p.effort), ['xhigh', 'medium'])
 })

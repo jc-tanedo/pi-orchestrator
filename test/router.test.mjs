@@ -1,13 +1,17 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  DEFAULT_STALL_LIMIT,
   EDIT_TOOLS,
+  EXECUTOR_EFFORTS,
   EXIT_PLAN_TOOL,
   INITIAL_STATE,
   PROTOCOL_PROMPT,
   REVIEW_TOOL,
   STALL_CUSTOM_TYPE,
   blockReason,
+  capThinkingLevel,
+  exitPlanEffort,
   isDelegateNotice,
   isStallRound,
   isStandaloneHandoff,
@@ -20,6 +24,9 @@ import { createStats } from '../stats.js'
 test('router constants and protocol prompt describe two-phase orchestration', () => {
   assert.deepEqual(INITIAL_STATE, { phase: 'plan', failures: 0, handoffs: 0 })
   assert.equal(Object.isFrozen(INITIAL_STATE), true)
+  assert.equal(DEFAULT_STALL_LIMIT, 5)
+  assert.deepEqual(EXECUTOR_EFFORTS, ['low', 'medium', 'high'])
+  assert.equal(Object.isFrozen(EXECUTOR_EFFORTS), true)
   assert.equal(EXIT_PLAN_TOOL, 'exit_plan_mode')
   assert.equal(REVIEW_TOOL, 'request_plan_review')
   assert.equal(STALL_CUSTOM_TYPE, 'orchestrator-plan-review')
@@ -29,6 +36,9 @@ test('router constants and protocol prompt describe two-phase orchestration', ()
   assert.match(PROTOCOL_PROMPT, /exit_plan_mode/)
   assert.match(PROTOCOL_PROMPT, /request_plan_review/)
   assert.match(PROTOCOL_PROMPT, /Re-plan if/)
+  assert.match(PROTOCOL_PROMPT, /repeated consecutive failing tool rounds/i)
+  assert.match(PROTOCOL_PROMPT, /\beffort\b/i)
+  assert.match(PROTOCOL_PROMPT, /\blow\b.*\bmedium\b.*\bhigh\b/is)
 })
 
 test('protocol prompt keeps routine checks and TDD runs in execute mode with fail-fast verification', () => {
@@ -97,7 +107,7 @@ test('handoff is accepted only when it is the sole tool call in the assistant re
   assert.equal(isStandaloneHandoff([handoff, handoff]), false)
   assert.equal(isStandaloneHandoff([check]), undefined)
   assert.deepEqual(nextState(INITIAL_STATE, [{ toolCallId: 'call_1', toolName: EXIT_PLAN_TOOL, isError: false }], new Set(), false), INITIAL_STATE)
-  const executing = { phase: 'execute', failures: 1, handoffs: 1 }
+  const executing = { phase: 'execute', failures: DEFAULT_STALL_LIMIT - 1, handoffs: 1 }
   assert.deepEqual(nextState(executing, [
     { toolCallId: 'call_handoff', toolName: REVIEW_TOOL, isError: true },
     { toolCallId: 'call_failure', toolName: 'read', isError: true },
@@ -127,23 +137,109 @@ test('nextState and isStallRound transition between plan and execute phases', ()
   const afterExecutorDeny = nextState(executing, [{ toolCallId: 'call_denied', toolName: EXIT_PLAN_TOOL, isError: true }], denials)
   assert.deepEqual(afterExecutorDeny, executing)
 
-  const fail1Result = { toolCallId: 'call_3', toolName: 'read', isError: true }
-  assert.equal(isStallRound(executing, [fail1Result], denials), false)
-  const failedOnce = nextState(executing, [fail1Result], denials)
-  assert.deepEqual(failedOnce, { phase: 'execute', failures: 1, handoffs: 1 })
+  // Default stall limit (5): 4 failures stay in execute, success resets to 0, 5th triggers stall
+  let state = executing
+  for (let count = 1; count <= 4; count++) {
+    const failResult = { toolCallId: `call_fail_${count}`, toolName: 'read', isError: true }
+    assert.equal(isStallRound(state, [failResult], denials), false)
+    state = nextState(state, [failResult], denials)
+    assert.deepEqual(state, { phase: 'execute', failures: count, handoffs: 1 })
+  }
 
-  const recovered = nextState(failedOnce, [{ toolCallId: 'call_4', toolName: 'read', isError: false }], denials)
+  const recovered = nextState(state, [{ toolCallId: 'call_ok', toolName: 'read', isError: false }], denials)
   assert.deepEqual(recovered, { phase: 'execute', failures: 0, handoffs: 1 })
 
-  const stillFailedOnce = nextState(failedOnce, [{ toolCallId: 'call_denied', toolName: EXIT_PLAN_TOOL, isError: true }], denials)
-  assert.deepEqual(stillFailedOnce, failedOnce)
+  state = recovered
+  for (let count = 1; count <= 4; count++) {
+    const failResult = { toolCallId: `call_fail2_${count}`, toolName: 'read', isError: true }
+    assert.equal(isStallRound(state, [failResult], denials), false)
+    state = nextState(state, [failResult], denials)
+    assert.deepEqual(state, { phase: 'execute', failures: count, handoffs: 1 })
+  }
 
-  const fail2Result = { toolCallId: 'call_5', toolName: 'bash', isError: true }
-  assert.equal(isStallRound(failedOnce, [fail2Result], denials), true)
-  assert.equal(isStallRound(failedOnce, [fail2Result, { toolCallId: 'call_6', toolName: REVIEW_TOOL, isError: false }], denials), false)
-  assert.equal(isStallRound(INITIAL_STATE, [fail2Result], denials), false)
-  const stalledBackToPlan = nextState(failedOnce, [fail2Result], denials)
+  const stillFailedFour = nextState(state, [{ toolCallId: 'call_denied', toolName: EXIT_PLAN_TOOL, isError: true }], denials)
+  assert.deepEqual(stillFailedFour, state)
+
+  const fail5Result = { toolCallId: 'call_5', toolName: 'bash', isError: true }
+  assert.equal(isStallRound(state, [fail5Result], denials), true)
+  assert.equal(isStallRound(state, [fail5Result, { toolCallId: 'call_6', toolName: REVIEW_TOOL, isError: false }], denials), false)
+  assert.equal(isStallRound(INITIAL_STATE, [fail5Result], denials), false)
+  const stalledBackToPlan = nextState(state, [fail5Result], denials)
   assert.deepEqual(stalledBackToPlan, { phase: 'plan', failures: 0, handoffs: 1 })
+
+  // Custom stallLimit = 2
+  const failOnce = nextState(executing, [{ toolCallId: 'c1', toolName: 'read', isError: true }], denials, true, { stallLimit: 2 })
+  assert.deepEqual(failOnce, { phase: 'execute', failures: 1, handoffs: 1 })
+  assert.equal(isStallRound(failOnce, [{ toolCallId: 'c2', toolName: 'read', isError: true }], denials, true, 2), true)
+  assert.deepEqual(nextState(failOnce, [{ toolCallId: 'c2', toolName: 'read', isError: true }], denials, true, { stallLimit: 2 }), {
+    phase: 'plan',
+    failures: 0,
+    handoffs: 1,
+  })
+
+  // Custom stallLimit = 1
+  assert.equal(isStallRound(executing, [{ toolCallId: 'c3', toolName: 'read', isError: true }], denials, true, 1), true)
+  assert.deepEqual(nextState(executing, [{ toolCallId: 'c3', toolName: 'read', isError: true }], denials, true, { stallLimit: 1 }), {
+    phase: 'plan',
+    failures: 0,
+    handoffs: 1,
+  })
+
+  // Infinity never stalls
+  let unlim = executing
+  for (let i = 1; i <= 7; i++) {
+    const r = { toolCallId: `u_${i}`, toolName: 'read', isError: true }
+    assert.equal(isStallRound(unlim, [r], denials, true, Infinity), false)
+    unlim = nextState(unlim, [r], denials, true, { stallLimit: Infinity })
+  }
+  assert.deepEqual(unlim, { phase: 'execute', failures: 7, handoffs: 1 })
+})
+
+test('exitPlanEffort, capThinkingLevel, and executorEffort state lifecycle work as specified', () => {
+  assert.equal(exitPlanEffort([{ type: 'toolCall', name: EXIT_PLAN_TOOL, arguments: { plan: 'x', effort: 'low' } }]), 'low')
+  assert.equal(exitPlanEffort([{ type: 'toolCall', name: EXIT_PLAN_TOOL, arguments: { plan: 'x' } }]), undefined)
+  assert.equal(exitPlanEffort([{ type: 'toolCall', name: EXIT_PLAN_TOOL, arguments: { plan: 'x', effort: 'max' } }]), undefined)
+  assert.equal(exitPlanEffort([{ type: 'toolCall', name: EXIT_PLAN_TOOL, arguments: { plan: 'x', effort: 'invalid' } }]), undefined)
+  assert.equal(exitPlanEffort([{ type: 'toolCall', name: 'read', arguments: { path: 'a' } }]), undefined)
+
+  assert.equal(capThinkingLevel('low', 'high'), 'low')
+  assert.equal(capThinkingLevel('high', 'medium'), 'medium')
+  assert.equal(capThinkingLevel('high', 'low'), 'low')
+  assert.equal(capThinkingLevel('high', 'xhigh'), 'high')
+  assert.equal(capThinkingLevel('low', 'off'), 'off')
+  assert.equal(capThinkingLevel(undefined, 'high'), 'high')
+  assert.equal(capThinkingLevel('invalid', 'medium'), 'medium')
+
+  const denials = new Set()
+  const exitResult = [{ toolCallId: 'e1', toolName: EXIT_PLAN_TOOL, isError: false }]
+
+  // Valid executorEffort stored on standalone handoff
+  const execWithEffort = nextState(INITIAL_STATE, exitResult, denials, true, { executorEffort: 'low' })
+  assert.deepEqual(execWithEffort, { phase: 'execute', failures: 0, handoffs: 1, executorEffort: 'low' })
+
+  // Omitting executorEffort omits key completely
+  const execWithoutEffort = nextState(INITIAL_STATE, exitResult, denials, true, {})
+  assert.deepEqual(Object.keys(execWithoutEffort).sort(), ['failures', 'handoffs', 'phase'])
+
+  // Failure increments & recovery preserve executorEffort
+  const failed = nextState(execWithEffort, [{ toolCallId: 'f1', toolName: 'read', isError: true }], denials)
+  assert.deepEqual(failed, { phase: 'execute', failures: 1, handoffs: 1, executorEffort: 'low' })
+  const recovered = nextState(failed, [{ toolCallId: 'ok1', toolName: 'read', isError: false }], denials)
+  assert.deepEqual(recovered, { phase: 'execute', failures: 0, handoffs: 1, executorEffort: 'low' })
+
+  // request_plan_review drops executorEffort
+  const reviewed = nextState(execWithEffort, [{ toolCallId: 'r1', toolName: REVIEW_TOOL, isError: false }], denials)
+  assert.deepEqual(reviewed, { phase: 'plan', failures: 0, handoffs: 1 })
+  assert.equal('executorEffort' in reviewed, false)
+
+  // Stall drops executorEffort
+  const aboutToStall = { ...execWithEffort, failures: 4 }
+  const stalled = nextState(aboutToStall, [{ toolCallId: 'f5', toolName: 'read', isError: true }], denials)
+  assert.deepEqual(stalled, { phase: 'plan', failures: 0, handoffs: 1 })
+  assert.equal('executorEffort' in stalled, false)
+
+  // Non-standalone exit_plan_mode ignores executorEffort
+  assert.deepEqual(nextState(INITIAL_STATE, exitResult, denials, false, { executorEffort: 'low' }), INITIAL_STATE)
 })
 
 test('isDelegateNotice and noticeOnly distinguish ACP delegate notifications from real user input', () => {
