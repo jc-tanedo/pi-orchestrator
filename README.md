@@ -64,22 +64,22 @@ Key design choices:
 
 ## Real-world results
 
-Observed main-session metrics from four recent metered `Astra → Luna` sessions spanning quick configuration lookups to an 8-hour autonomous build:
+Observed main-session metrics from four recent metered `Astra → Luna` sessions spanning interactive configuration work to an 8-hour autonomous build:
 
 | Workload | Calls (Plan / Exec) | Exec Share | Exec Cache Hit | Actual Cost (Plan / Exec) | Same-Volume Planner* | Est. Savings* |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Game with custom building mechanics (multi-floor level build, isolated simulation & live deploy) | 720 (27 / 693) | 96.3% | 95.8% | $9.07 ($7.27 / $1.80) | $113.49 | ~92% |
 | Multi-file plugin audit, refactor & test suite | 202 (6 / 196) | 97.0% | 97.2% | $1.65 ($1.39 / $0.26) | $15.58 | ~89% |
 | Containerized video-streaming service debugging | 95 (13 / 82) | 86.3% | 97.3% | $1.39 ($1.28 / $0.12) | $8.13 | ~83% |
-| Self-hosted service configuration investigation (`v0.4.0`) | 36 (7 / 29) | 80.6% | 95.7% | $0.44 ($0.43 / $0.01) | $1.19 | ~63% |
-| **Total (4 sessions)** | **1,053 (53 / 1,000)** | **95.0%** | **96.0%** | **$12.56 ($10.37 / $2.19)** | **$138.40** | **~91%** |
+| Self-hosted service config, mounts & container build refactor (`v0.4.0`) | 138 (35 / 103) | 74.6% | 97.5% | $2.95 ($2.85 / $0.09) | $8.04 | ~63% |
+| **Total (4 sessions)** | **1,155 (81 / 1,074)** | **93.0%** | **96.1%** | **$15.06 ($12.79 / $2.27)** | **$145.25** | **~90%** |
 
 Key takeaways:
 
-- **Scales with execution volume:** Execution-heavy tasks offloaded 86%–97% of turns to the fast executor (`~83%–92%` lower spend at equivalent token volume), while shorter lookup/config sessions still cut costs by `~63%`.
-- **High prompt cache efficiency:** Keeping the protocol prompt and tool declarations static sustained **95.7%–97.3%** executor prompt cache hit rates across multi-hour runs.
+- **Scales with execution volume:** Execution-heavy tasks offloaded 86%–97% of turns to the fast executor (`~83%–92%` lower spend at equivalent token volume), while interactive Q&A-heavy sessions still cut costs by `~63%`.
+- **High prompt cache efficiency:** Keeping the protocol prompt and tool declarations static sustained **95.8%–97.5%** executor prompt cache hit rates across multi-hour runs.
 - **Quality & safety escalation:** On the 720-call game build, `7` `request_plan_review` escalations caught real simulation and geometry defects (clearance bugs, boundary blocks, state side effects) and paused deployment when live state unexpectedly diverged.
-- **Adaptive executor effort (`v0.4.0`):** In the configuration investigation session, the planner automatically dialed routine checks down via `exit_plan_mode` (`4× low`, `2× medium`) without changing session thinking settings.
+- **Adaptive executor effort & stall tuning (`v0.4.0`):** Across 28 turns in the container-build refactor, the planner set `effort` on `20/20` handoffs (`12× low` averaging `6.6s`/call, `8× medium` averaging `14.5s`/call, vs `29.9s`/call at fixed `high` on the game build), and the default `5`-round stall threshold avoided `2` false-positive escalations (`0` stalls).
 
 <sub>*Main-session usage only (excluding optional external subagent runs). "Same-Volume Planner" prices the exact observed token volume at planner rates as an upper-bound comparison—a planner-only run may complete some tasks in fewer tool calls, though savings remain substantial on multi-step execution workloads.</sub>
 
