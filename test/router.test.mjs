@@ -321,6 +321,17 @@ test('protocol prompt closes conceptual-approval loophole and escalates overly h
   assert.match(REVIEW_TOOL_DESCRIPTION, /assumption mismatch/i)
 })
 
+test('protocol prompt enforces gate-failure verification, verbatim delegation, exact verify scope, and preview fast-path', () => {
+  assert.match(PROTOCOL_PROMPT, /no-edit visual previews\/demos\/screenshots/i)
+  assert.match(PROTOCOL_PROMPT, /pass exact file paths, symbol\/API names, and invariants verbatim/i)
+  assert.match(PROTOCOL_PROMPT, /dropping red-phase test filters/i)
+  assert.match(PROTOCOL_PROMPT, /avoiding unrequested full-suite re-runs/i)
+  assert.match(PROTOCOL_PROMPT, /never dismiss a failing type-check, build, lint, or test gate as pre-existing without verifying against HEAD/i)
+
+  assert.match(EXIT_PLAN_PLAN_DESCRIPTION, /no-edit previews\/demos/i)
+  assert.match(EXIT_PLAN_RESULT_TEXT, /never dismissing a failing gate as pre-existing without verifying against HEAD/i)
+})
+
 test('stats human report omits redundant per-pair section for single-pair requests and includes it for multi-pair requests', () => {
   const stats = createStats()
   stats.route('astra-luna/high', 'plan', true)
