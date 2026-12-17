@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
+import { EXIT_PLAN_PLAN_DESCRIPTION, EXIT_PLAN_RESULT_TEXT } from '../router.js'
 
 const testHomes = new Set()
 const temporaryHome = prefix => {
@@ -179,7 +180,9 @@ test('plan mode blocks edits unconditionally even on natural prompts without key
 
   assert.equal(results.find(m => m.toolName === 'bash').isError, false)
   assert.equal(results.find(m => m.toolName === 'ctx_execute').isError, false)
-  assert.equal(results.find(m => m.toolName === 'exit_plan_mode').isError, false)
+  const exitPlanResult = results.find(m => m.toolName === 'exit_plan_mode')
+  assert.equal(exitPlanResult.isError, false)
+  assert.equal(exitPlanResult.content[0].text, EXIT_PLAN_RESULT_TEXT)
   assert.equal(results.at(-1).toolName, 'write')
   assert.equal(results.at(-1).isError, false)
   assert.equal(readFileSync(join(home, 'out.txt'), 'utf8'), 'executor wrote')
@@ -297,6 +300,8 @@ test('mid-request pair switch preserves execute phase and system prompt/tools st
   assert.deepEqual(payloads[0].tools, payloads[1].tools)
   assert(payloads[0].tools.includes('exit_plan_mode'))
   assert(payloads[0].tools.includes('request_plan_review'))
+  assert.equal(payloads[0].exitPlanPlanDescription, EXIT_PLAN_PLAN_DESCRIPTION)
+  assert.equal(payloads[0].exitPlanPlanDescription, payloads[1].exitPlanPlanDescription)
   assert.equal(messages.find(m => m.toolName === 'write').isError, false)
   const { last, totals } = await rpc('prompt', { message: '/orchestrator-stats json' })
   assert.equal(last.pairs['astra-luna/medium'].calls, 2)

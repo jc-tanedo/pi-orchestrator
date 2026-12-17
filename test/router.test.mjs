@@ -4,6 +4,8 @@ import {
   DEFAULT_STALL_LIMIT,
   EDIT_TOOLS,
   EXECUTOR_EFFORTS,
+  EXIT_PLAN_PLAN_DESCRIPTION,
+  EXIT_PLAN_RESULT_TEXT,
   EXIT_PLAN_TOOL,
   INITIAL_STATE,
   PROTOCOL_PROMPT,
@@ -278,6 +280,27 @@ test('isDelegateNotice and noticeOnly distinguish ACP delegate notifications fro
 test('protocol prompt caps read-only review delegates to one focused pass', () => {
   assert.match(PROTOCOL_PROMPT, /at most one focused review pass/i)
   assert.match(PROTOCOL_PROMPT, /speculative edge cases/i)
+})
+
+test('protocol prompt and exit_plan_mode copy require grounded prescriptive plans and authoritative execution', () => {
+  assert.doesNotMatch(PROTOCOL_PROMPT, /well-scoped/i)
+  assert.match(PROTOCOL_PROMPT, /inspect the relevant files, symbols, callers, and tests/i)
+  assert.match(PROTOCOL_PROMPT, /prescriptive, self-contained plan/i)
+  assert.match(PROTOCOL_PROMPT, /rephrase of the user's request/i)
+  assert.match(PROTOCOL_PROMPT, /low only when exact edits\/commands are already spelled out/i)
+  assert.match(PROTOCOL_PROMPT, /Treat the latest plan as authoritative/i)
+  assert.match(PROTOCOL_PROMPT, /silently redesigning/i)
+  assert.match(PROTOCOL_PROMPT, /contradicts plan assumptions/i)
+
+  assert.match(EXIT_PLAN_PLAN_DESCRIPTION, /prescriptive, self-contained/i)
+  assert.match(EXIT_PLAN_PLAN_DESCRIPTION, /rephrase/i)
+  assert.match(EXIT_PLAN_PLAN_DESCRIPTION, /exact target files and symbols/i)
+  assert.match(EXIT_PLAN_PLAN_DESCRIPTION, /invariants/i)
+  assert.match(EXIT_PLAN_PLAN_DESCRIPTION, /Re-plan if:/)
+
+  assert.match(EXIT_PLAN_RESULT_TEXT, /Treat the plan above as authoritative/i)
+  assert.match(EXIT_PLAN_RESULT_TEXT, /contradicts the plan/i)
+  assert.match(EXIT_PLAN_RESULT_TEXT, /request_plan_review/)
 })
 
 test('stats human report omits redundant per-pair section for single-pair requests and includes it for multi-pair requests', () => {

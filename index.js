@@ -3,6 +3,8 @@ import { directModels, registerCustomPairs } from './custom-pairs.js'
 import {
   DEFAULT_STALL_LIMIT,
   EXECUTOR_EFFORTS,
+  EXIT_PLAN_PLAN_DESCRIPTION,
+  EXIT_PLAN_RESULT_TEXT,
   EXIT_PLAN_TOOL,
   INITIAL_STATE,
   PROTOCOL_PROMPT,
@@ -153,13 +155,13 @@ export default function orchestrator(pi) {
     defaultActive: false,
     exposure: 'model-only',
     executionMode: 'sequential',
-    description: 'Planner only: call alone with a self-contained plan to hand execution to the executor.',
+    description: 'Planner only: call alone with a prescriptive, self-contained plan to hand execution to the executor.',
     parameters: Type.Object({
-      plan: Type.String({ minLength: 1 }),
+      plan: Type.String({ minLength: 1, description: EXIT_PLAN_PLAN_DESCRIPTION }),
       effort: Type.Optional(Type.Union(
         EXECUTOR_EFFORTS.map(level => Type.Literal(level)),
         {
-          description: 'Optional executor reasoning effort (capped at the selected thinking level): low for mechanical edits/git/routine checks, medium for standard multi-file work/TDD, high for complex debugging, tricky invariants, or post-stall retries.',
+          description: 'Optional executor reasoning effort (capped at the selected thinking level): low only when exact edits/commands are already spelled out (mechanical edits/git/routine checks), medium for standard implementation/TDD, high for complex debugging, tricky invariants, or post-stall retries.',
         },
       )),
     }),
@@ -170,7 +172,7 @@ export default function orchestrator(pi) {
       return {
         content: [{
           type: 'text',
-          text: 'Plan mode is now off. Carry out the plan above, verify the result, and reply directly to the user when complete. Call request_plan_review if you hit a blocker, need a decision, or trigger a "Re-plan if" condition.',
+          text: EXIT_PLAN_RESULT_TEXT,
         }],
         details: {},
       }

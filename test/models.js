@@ -65,6 +65,7 @@ export default function fakeModels(pi) {
         model: model.id,
         effort: options.reasoning,
         tools: getCurrentTools(context.messages)?.map(t => t.name),
+        exitPlanPlanDescription: getCurrentTools(context.messages)?.find(t => t.name === 'exit_plan_mode')?.parameters?.properties?.plan?.description,
         system: context.systemPrompt || getCurrentSystemPrompt(context.messages),
         user: context.messages
           .filter(m => m.role === 'user')
