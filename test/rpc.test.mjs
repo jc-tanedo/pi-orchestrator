@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
-import { EXIT_PLAN_PLAN_DESCRIPTION, EXIT_PLAN_RESULT_TEXT } from '../router.js'
+import { EXIT_PLAN_PLAN_DESCRIPTION, EXIT_PLAN_RESULT_TEXT, REVIEW_TOOL_DESCRIPTION } from '../router.js'
 
 const testHomes = new Set()
 const temporaryHome = prefix => {
@@ -302,6 +302,8 @@ test('mid-request pair switch preserves execute phase and system prompt/tools st
   assert(payloads[0].tools.includes('request_plan_review'))
   assert.equal(payloads[0].exitPlanPlanDescription, EXIT_PLAN_PLAN_DESCRIPTION)
   assert.equal(payloads[0].exitPlanPlanDescription, payloads[1].exitPlanPlanDescription)
+  assert.equal(payloads[0].reviewToolDescription, REVIEW_TOOL_DESCRIPTION)
+  assert.equal(payloads[0].reviewToolDescription, payloads[1].reviewToolDescription)
   assert.equal(messages.find(m => m.toolName === 'write').isError, false)
   const { last, totals } = await rpc('prompt', { message: '/orchestrator-stats json' })
   assert.equal(last.pairs['astra-luna/medium'].calls, 2)

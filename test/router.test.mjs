@@ -10,6 +10,7 @@ import {
   INITIAL_STATE,
   PROTOCOL_PROMPT,
   REVIEW_TOOL,
+  REVIEW_TOOL_DESCRIPTION,
   STALL_CUSTOM_TYPE,
   blockReason,
   capThinkingLevel,
@@ -301,6 +302,23 @@ test('protocol prompt and exit_plan_mode copy require grounded prescriptive plan
   assert.match(EXIT_PLAN_RESULT_TEXT, /Treat the plan above as authoritative/i)
   assert.match(EXIT_PLAN_RESULT_TEXT, /contradicts the plan/i)
   assert.match(EXIT_PLAN_RESULT_TEXT, /request_plan_review/)
+})
+
+test('protocol prompt closes conceptual-approval loophole and escalates overly high-level coding plans', () => {
+  assert.match(PROTOCOL_PROMPT, /Approving high-level direction or Q&A answers.*not a concrete plan/i)
+  assert.match(PROTOCOL_PROMPT, /inspect files and implement.*punts/i)
+  assert.match(PROTOCOL_PROMPT, /every touched package\/workspace/i)
+  assert.match(PROTOCOL_PROMPT, /request_plan_review alone before editing if a non-trivial coding plan is too high-level/i)
+  assert.match(PROTOCOL_PROMPT, /do not escalate mechanical or already-specified 1-2 sentence tasks/i)
+
+  assert.match(EXIT_PLAN_PLAN_DESCRIPTION, /inspect files and implement/i)
+  assert.match(EXIT_PLAN_PLAN_DESCRIPTION, /high-level Q&A/i)
+  assert.match(EXIT_PLAN_PLAN_DESCRIPTION, /every touched package\/workspace/i)
+
+  assert.match(EXIT_PLAN_RESULT_TEXT, /Call request_plan_review before editing if a non-trivial coding plan is too high-level/i)
+
+  assert.match(REVIEW_TOOL_DESCRIPTION, /underspecified high-level coding plan/i)
+  assert.match(REVIEW_TOOL_DESCRIPTION, /assumption mismatch/i)
 })
 
 test('stats human report omits redundant per-pair section for single-pair requests and includes it for multi-pair requests', () => {

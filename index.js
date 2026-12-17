@@ -9,6 +9,7 @@ import {
   INITIAL_STATE,
   PROTOCOL_PROMPT,
   REVIEW_TOOL,
+  REVIEW_TOOL_DESCRIPTION,
   STALL_CUSTOM_TYPE,
   blockReason,
   capThinkingLevel,
@@ -185,7 +186,7 @@ export default function orchestrator(pi) {
     defaultActive: false,
     exposure: 'model-only',
     executionMode: 'sequential',
-    description: 'Executor only: call alone to return control to plan mode on a blocker, missing decision, or Re-plan trigger.',
+    description: REVIEW_TOOL_DESCRIPTION,
     parameters: Type.Object({ report: Type.String({ minLength: 1 }) }),
     async execute(_id, { report }, _signal, _onUpdate, ctx) {
       if (isStandaloneHandoff(latestAssistant(ctx)?.content) !== true) {
