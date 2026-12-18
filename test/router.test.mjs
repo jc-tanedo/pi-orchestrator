@@ -332,6 +332,14 @@ test('protocol prompt enforces gate-failure verification, verbatim delegation, e
   assert.match(EXIT_PLAN_RESULT_TEXT, /never dismissing a failing gate as pre-existing without verifying against HEAD/i)
 })
 
+test('protocol prompt forbids silent surrender in execute mode and read-only bounce handoffs in plan mode', () => {
+  assert.match(PROTOCOL_PROMPT, /Never hand off a read-only lookup to Execute mode solely to return the findings via request_plan_review/i)
+  assert.match(PROTOCOL_PROMPT, /Never reply to the user that the planned task could not be completed without first calling request_plan_review/i)
+
+  assert.match(EXIT_PLAN_PLAN_DESCRIPTION, /read-only bounce handoff solely to return via request_plan_review/i)
+  assert.match(EXIT_PLAN_RESULT_TEXT, /Never reply to the user that the planned task could not be completed without first calling request_plan_review/i)
+})
+
 test('stats human report omits redundant per-pair section for single-pair requests and includes it for multi-pair requests', () => {
   const stats = createStats()
   stats.route('astra-luna/high', 'plan', true)
