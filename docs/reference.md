@@ -36,6 +36,10 @@ All routing state is pure and stored on Pi's session branch via `pi.virtual-mode
 | `custom-pairs.js` | Persistent custom pairs in `<agentDir>/orchestrator-pairs/` plus `/orchestrator-create` and `/orchestrator-pairs`. |
 | `stats.js` | In-memory request and session metrics (`plan` / `execute` phases and JSON/text reporting). |
 
+## Parked improvements
+
+- **Pending-delegate guard (block-once):** In observed sessions, the executor occasionally spawned background `acp_delegate` researchers and called `request_plan_review` before awaiting them (`acp_delegate_wait`), causing an avoidable planner round-trip (e.g., Dec 18 Dockerfile optimization session T02). If this recurs, add a deterministic `tool_call` guard that tracks pending `runId`s and blocks `request_plan_review` **once** per unchanged pending set (prompting the executor to await or cancel first, while allowing a second call through so a hung delegate or changed `billion-context` completion envelope can never deadlock escalation).
+
 ## Development
 
 Install from the local checkout and verify model registration:

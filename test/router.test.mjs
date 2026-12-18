@@ -258,6 +258,21 @@ test('isDelegateNotice and noticeOnly distinguish ACP delegate notifications fro
     role: 'user',
     content: '[acp_delegate cancelled] **reviewer** (runId `del_000`) — stopped\nThis is an automated system message, NOT a user request.',
   }
+  const batchedCompleted = {
+    role: 'user',
+    content: [{
+      type: 'text',
+      text: '[acp_delegate] 2 delegates finished (2 completed).\n\n[acp_delegate completed] **researcher** (runId `del_a1`, exit 0)\n\n[acp_delegate completed] **researcher** (runId `del_b2`, exit 0)\n\nNo delegates are currently running.\nThis is an automated system notification, NOT a user message.',
+    }],
+  }
+  const batchedWithRecovery = {
+    role: 'user',
+    content: '⚠️ Recovery notice: 1 earlier delegate result never reached you (notification delivery failed); included below.\n\n[acp_delegate] 2 delegates finished (1 completed, 1 FAILED).\n\n[acp_delegate completed] **researcher** (runId `del_a1`, exit 0)\n\n[acp_delegate FAILED ⚠️] **worker** (runId `del_b2`, exit 1)\n\nThis is an automated system notification, NOT a user message.',
+  }
+  const quotedNotNotice = {
+    role: 'user',
+    content: 'Why did I see "[acp_delegate] 2 delegates finished (2 completed)." with runId `del_a1` and "This is an automated system notification, NOT a user message."?',
+  }
   const structuredCustom = {
     role: 'custom',
     customType: 'billion-context:delegate-notification',
@@ -268,11 +283,15 @@ test('isDelegateNotice and noticeOnly distinguish ACP delegate notifications fro
   assert.equal(isDelegateNotice(legacyCompleted), true)
   assert.equal(isDelegateNotice(legacyFailed), true)
   assert.equal(isDelegateNotice(legacyCancelled), true)
+  assert.equal(isDelegateNotice(batchedCompleted), true)
+  assert.equal(isDelegateNotice(batchedWithRecovery), true)
   assert.equal(isDelegateNotice(structuredCustom), true)
+  assert.equal(isDelegateNotice(quotedNotNotice), false)
   assert.equal(isDelegateNotice(realUser), false)
 
   const assistant = { role: 'assistant', content: [{ type: 'text', text: 'working' }] }
   assert.equal(noticeOnly([realUser, assistant, legacyCompleted]), true)
+  assert.equal(noticeOnly([realUser, assistant, batchedCompleted]), true)
   assert.equal(noticeOnly([realUser, assistant, structuredCustom]), true)
   assert.equal(noticeOnly([realUser, assistant, legacyCompleted, realUser]), false)
   assert.equal(noticeOnly([realUser, assistant]), false)
@@ -338,6 +357,11 @@ test('protocol prompt forbids silent surrender in execute mode and read-only bou
 
   assert.match(EXIT_PLAN_PLAN_DESCRIPTION, /read-only bounce handoff solely to return via request_plan_review/i)
   assert.match(EXIT_PLAN_RESULT_TEXT, /Never reply to the user that the planned task could not be completed without first calling request_plan_review/i)
+})
+
+test('protocol prompt requires resolving blocking read-only prerequisites in plan mode', () => {
+  assert.match(PROTOCOL_PROMPT, /Resolve blocking read-only prerequisites.*in Plan mode before calling exit_plan_mode rather than embedding them as step 1 of an Execute plan/i)
+  assert.match(EXIT_PLAN_PLAN_DESCRIPTION, /Resolve blocking read-only prerequisites.*in Plan mode first/i)
 })
 
 test('stats human report omits redundant per-pair section for single-pair requests and includes it for multi-pair requests', () => {

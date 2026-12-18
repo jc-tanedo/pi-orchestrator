@@ -264,20 +264,22 @@ test('stall guard resets on success and hands back after five consecutive failur
 
 test('real user steering resets to plan mode while ACP delegate notices preserve active execute phase', async t => {
   const notice = '[acp_delegate completed] **reviewer** (runId `del_example_1234`) — usage summary\nTokens: 10\nThis is an automated system message, NOT a user request.'
+  const batchedNotice = '[acp_delegate] 2 delegates finished (2 completed).\n\n[acp_delegate completed] **researcher** (runId `del_a1`, exit 0)\n\n[acp_delegate completed] **researcher** (runId `del_b2`, exit 0)\n\nThis is an automated system notification, NOT a user message.'
   const rpc = session(t, [
     { ...exitPlan, steer: notice },
     { ...check, steer: notice.replace('completed', 'FAILED') },
+    { ...check, steer: batchedNotice },
     { ...check, steer: 'Actually stop and explain first' },
     null,
   ])
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   const messages = await rpc('prompt', { message: 'Implement feature' })
   const replies = messages.filter(m => m.role === 'assistant')
-  assert.deepEqual(replies.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna', 'astra'])
+  assert.deepEqual(replies.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna', 'luna', 'astra'])
   const { last, totals } = await rpc('prompt', { message: '/orchestrator-stats json' })
   assert.equal(last.calls, 1)
   assert.equal(Object.values(totals)[0].requests, 2)
-  assert.equal(Object.values(totals)[0].calls, 4)
+  assert.equal(Object.values(totals)[0].calls, 5)
 })
 
 test('mid-request pair switch preserves execute phase and system prompt/tools stay static across phases', async t => {
