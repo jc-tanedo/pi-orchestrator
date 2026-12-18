@@ -44,6 +44,7 @@ function session(t, script = [], options = {}) {
       PI_SKIP_VERSION_CHECK: '1',
       ...(options.maxAttempts === undefined ? {} : { PI_ORCHESTRATOR_MAX_ATTEMPTS: String(options.maxAttempts) }),
       ...(options.stallLimit === undefined ? {} : { PI_ORCHESTRATOR_STALL_LIMIT: String(options.stallLimit) }),
+      ...(options.reviewDelegate === undefined ? {} : { PI_ORCHESTRATOR_REVIEW_DELEGATE: String(options.reviewDelegate) }),
     },
   })
   const childFinished = new Promise(resolveFinished => {
@@ -856,4 +857,53 @@ test('planner exit_plan_mode effort controls executor thinking level capped at s
   await astraMedRpc('set_thinking_level', { level: 'medium' })
   const sameMed = assistantPayloads(await astraMedRpc('prompt', { message: 'Same model medium capped' }))
   assert.deepEqual(sameMed.map(p => p.effort), ['xhigh', 'medium'])
+})
+
+test('review delegate pass is default on, toggleable via env var and /orchestrator-review, and stays static across phases', async t => {
+  const envOffRpc = session(t, [exitPlan, null], { reviewDelegate: 'off' })
+  await envOffRpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const envOffPayloads = assistantPayloads(await envOffRpc('prompt', { message: 'Refactor' }))
+  assert.equal(envOffPayloads[0].system, envOffPayloads[1].system)
+  assert.match(envOffPayloads[0].system, /Do not prescribe read-only review delegates in the plan/i)
+  assert.doesNotMatch(envOffPayloads[0].system, /For large or multi-file changes, include a single read-only reviewer delegate pass/i)
+
+  const invalidEnvRpc = session(t, [exitPlan, null], { reviewDelegate: 'maybe' })
+  await invalidEnvRpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const invalidPayloads = assistantPayloads(await invalidEnvRpc('prompt', { message: 'Default on' }))
+  assert.match(invalidPayloads[0].system, /For large or multi-file changes, include a single read-only reviewer delegate pass/i)
+
+  const notices = []
+  const cmdRpc = session(t, [exitPlan, null, exitPlan, null, exitPlan, null], { notify: msg => notices.push(msg) })
+  await cmdRpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  await cmdRpc('prompt', { message: '/orchestrator-review' })
+  assert.match(notices.at(-1), /\bon\b/i)
+
+  const onPayloads = assistantPayloads(await cmdRpc('prompt', { message: 'First refactor' }))
+  assert.equal(onPayloads[0].system, onPayloads[1].system)
+  assert.match(onPayloads[0].system, /For large or multi-file changes, include a single read-only reviewer delegate pass/i)
+
+  await cmdRpc('prompt', { message: '/orchestrator-review off' })
+  assert.match(notices.at(-1), /\boff\b/i)
+  const offPayloads = assistantPayloads(await cmdRpc('prompt', { message: 'Second refactor' }))
+  assert.equal(offPayloads[0].system, offPayloads[1].system)
+  assert.match(offPayloads[0].system, /Do not prescribe read-only review delegates in the plan/i)
+
+  await cmdRpc('prompt', { message: '/orchestrator-review invalid' })
+  assert.match(notices.at(-1), /on or off/i)
+  await cmdRpc('prompt', { message: '/orchestrator-review' })
+  assert.match(notices.at(-1), /\boff\b/i)
+
+  await cmdRpc('prompt', { message: '/orchestrator-review on' })
+  const restoredPayloads = assistantPayloads(await cmdRpc('prompt', { message: 'Third refactor' }))
+  assert.equal(restoredPayloads[0].system, restoredPayloads[1].system)
+  assert.match(restoredPayloads[0].system, /For large or multi-file changes, include a single read-only reviewer delegate pass/i)
+})
+
+test('ctx_execute exit=1 soft-fail with isError=false counts toward stall limit', async t => {
+  const ctxSoftFail = { name: 'ctx_execute', args: { code: 'npm test', success: true, text: 'exit 1 · 42 B\nfailed' } }
+  const rpc = session(t, [exitPlan, ctxSoftFail, ctxSoftFail, null], { stallLimit: 2 })
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const replies = (await rpc('prompt', { message: 'Run failing tests' })).filter(m => m.role === 'assistant')
+  assert.deepEqual(replies.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna', 'astra'])
+  assert.match(JSON.parse(replies.at(-1).content[0].text).user.at(-1), /2 consecutive executor tool rounds failed/)
 })

@@ -21,6 +21,7 @@ import {
   isToolFailure,
   nextState,
   noticeOnly,
+  protocolPrompt,
 } from '../router.js'
 import { createStats } from '../stats.js'
 
@@ -98,6 +99,36 @@ test('isToolFailure ignores policy denials and handles nested codemode results',
     isError: true,
     details: { calls: [{ id: 'call_code_3/1', name: 'read', status: 'ok' }] },
   }, denials), true)
+  assert.equal(isToolFailure({
+    toolCallId: 'ctx_soft_fail',
+    toolName: 'ctx_execute',
+    isError: false,
+    content: [{ type: 'text', text: 'exit 1 · 1943 B\nfailing test output' }],
+  }, denials), true)
+  assert.equal(isToolFailure({
+    toolCallId: 'ctx_soft_fail_2',
+    toolName: 'ctx_execute',
+    isError: false,
+    content: 'exit 2 · 42 B\nsyntax error',
+  }, denials), true)
+  assert.equal(isToolFailure({
+    toolCallId: 'ctx_ok',
+    toolName: 'ctx_execute',
+    isError: false,
+    content: [{ type: 'text', text: 'exit 0 · 100 B\nall good' }],
+  }, denials), false)
+  assert.equal(isToolFailure({
+    toolCallId: 'call_denied',
+    toolName: 'ctx_execute',
+    isError: false,
+    content: [{ type: 'text', text: 'exit 1 · 42 B\ndenied' }],
+  }, denials), false)
+  assert.equal(isToolFailure({
+    toolCallId: 'read_ok',
+    toolName: 'read',
+    isError: false,
+    content: [{ type: 'text', text: 'exit 1 · 42 B\njust file text' }],
+  }, denials), false)
 })
 
 test('handoff is accepted only when it is the sole tool call in the assistant response', () => {
@@ -367,6 +398,20 @@ test('protocol prompt requires resolving blocking read-only prerequisites in pla
 test('protocol prompt clarifies read-only external lookups are allowed in plan mode and researcher delegations', () => {
   assert.match(PROTOCOL_PROMPT, /Read-only external lookups.*are allowed/i)
   assert.match(PROTOCOL_PROMPT, /do not forbid them when delegating to read-only researchers/i)
+})
+
+test('protocolPrompt toggles planned reviewer delegate pass and enforces pre-reply plan checklist', () => {
+  const defaultPrompt = protocolPrompt()
+  assert.equal(defaultPrompt, PROTOCOL_PROMPT)
+  assert.match(defaultPrompt, /For large or multi-file changes, include a single read-only reviewer delegate pass/i)
+  assert.match(defaultPrompt, /verify every planned requirement and final-reply caveat is covered/i)
+  assert.match(EXIT_PLAN_RESULT_TEXT, /verify every planned requirement and final-reply caveat is covered/i)
+
+  const disabledPrompt = protocolPrompt({ reviewDelegate: false })
+  assert.doesNotMatch(disabledPrompt, /For large or multi-file changes, include a single read-only reviewer delegate pass/i)
+  assert.match(disabledPrompt, /Do not prescribe read-only review delegates in the plan/i)
+  assert.match(disabledPrompt, /Do not run read-only review delegate passes unless the user explicitly asks/i)
+  assert.match(disabledPrompt, /verify every planned requirement and final-reply caveat is covered/i)
 })
 
 test('stats human report omits redundant per-pair section for single-pair requests and includes it for multi-pair requests', () => {

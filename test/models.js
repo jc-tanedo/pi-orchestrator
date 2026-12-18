@@ -17,9 +17,9 @@ export default function fakeModels(pi) {
     name: 'ctx_execute',
     label: 'Context Execute',
     description: 'Scripted Context Mode execution',
-    parameters: { type: 'object', properties: { code: { type: 'string' }, success: { type: 'boolean' } } },
-    async execute(_id, { success = true }) {
-      return { content: [{ type: 'text', text: success ? 'verified' : 'failed' }], isError: !success }
+    parameters: { type: 'object', properties: { code: { type: 'string' }, success: { type: 'boolean' }, text: { type: 'string' } } },
+    async execute(_id, { success = true, text }) {
+      return { content: [{ type: 'text', text: text ?? (success ? 'verified' : 'failed') }], isError: !success }
     },
   })
 

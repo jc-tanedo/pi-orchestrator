@@ -147,10 +147,28 @@ For mixed pairs and custom pairs, the selected thinking level acts as both the p
 | `/orchestrator-pairs` | List and edit saved custom pairs. |
 | `/orchestrator-limit` | Show or set the maximum planner-to-executor handoffs per user request (`<N>` or `unlimited`). |
 | `/orchestrator-stall-limit` | Show or set consecutive executor tool failures before returning to Plan mode (`<N>` or `unlimited`, default `5`). |
+| `/orchestrator-review` | Show or toggle planned read-only review delegate passes on large/multi-file changes (`<on\|off>`, default `on`). |
 | `/orchestrator-stats` | Show timing, calls, handoffs, blocks, errors, and cache share by pair/thinking level and phase (`json` for raw output). |
 | `/orchestrator-refresh` | Refresh orchestrator model versions from configured providers (`litellm`, `openai-codex`, `anthropic`). |
 | `PI_ORCHESTRATOR_MAX_ATTEMPTS` | Optional environment variable setting the default per-request handoff cap (positive integer or `unlimited`, default `unlimited`). |
 | `PI_ORCHESTRATOR_STALL_LIMIT` | Optional environment variable setting the default consecutive-failure stall threshold (positive integer or `unlimited`, default `5`). |
+| `PI_ORCHESTRATOR_REVIEW_DELEGATE` | Optional environment variable setting the default planned review delegate behavior (`on`/`off`, default `on`). |
+
+### Configuration options: pros and cons
+
+- **Planned review delegate pass (`/orchestrator-review <on|off>` · `PI_ORCHESTRATOR_REVIEW_DELEGATE`, default `on`):**
+  - *When `on` (default):* Plan mode includes a single read-only `reviewer` delegate pass (checking `git diff` against the plan's requirements and invariants) as part of final verification on large or multi-file changes.
+  - **Pros:** Catches design bugs, subtle regressions, and dropped plan requirements in a clean context for a fraction of the cost of a full planner post-execution review (`~$0.05–$0.25` vs `~$0.40–$0.75+` on a large main-session prefix).
+  - **Cons:** Adds one delegate turn (~30–90s) and delegate token cost on large/multi-file tasks; requires a subagent extension (such as `billion-context` `acp_delegate`) to have effect; toggling `/orchestrator-review` mid-session changes the static `orchestrator` prompt section on the next turn (one-time prefix cache miss on that switch).
+  - *When `off`:* Disables planned and executor-initiated review delegate passes unless you explicitly ask—faster and cheaper for rapid iteration or when you prefer reviewing diffs yourself.
+
+- **Consecutive-failure stall limit (`/orchestrator-stall-limit <N|unlimited>` · `PI_ORCHESTRATOR_STALL_LIMIT`, default `5`):**
+  - **Pros:** Lower values (`2`–`3`) pull the planner back quickly when a weaker executor loops on errors. Higher values (`5`+) or `unlimited` avoid false-positive planner escalations during normal TDD red-green cycles or exploratory debugging.
+  - **Cons:** Too low burns expensive planner turns on recoverable typos or expected test failures; too high (or `unlimited`) lets a stuck executor thrash longer before getting help.
+
+- **Per-request handoff cap (`/orchestrator-limit <N|unlimited>` · `PI_ORCHESTRATOR_MAX_ATTEMPTS`, default `unlimited`):**
+  - **Pros:** Setting a finite cap (e.g. `2`–`4`) puts a hard ceiling on planner↔executor bounce loops and unexpected spend on ambiguous tasks.
+  - **Cons:** Complex multi-stage tasks with legitimate mid-flight blockers or `[plan review]` replans can stop early (`Execution limit reached`) and require another user turn to continue.
 
 ## Plugin compatibility
 
@@ -178,7 +196,7 @@ Notes below reflect real-world multi-session behavior when running `pi-orchestra
   - **Un-ranged `read` gating:** In Pi, upstream v2 blocks un-ranged `read` calls on non-media files `>16 KB`, redirecting the model to `ctx_execute` or a ranged `read` (`offset`/`limit`). Oversized `bash` outputs are allowed to run and then spooled/summarized in `tool_result`.
   - **Exempt `codemode` from `tool_result` truncation:** Because `context-mode` v2 aggressively spools/truncates large `tool_result` payloads (down to `~200–250 B` with `ctx_search` hints), it can defeat Pi's built-in `codemode` batched reads and `api()` lookups, forcing extra planner turns. Exempt `codemode` in Pi's `settings.json`: `"contextMode": { "excludeTools": ["codemode"] }`.
   - **Project-root confinement:** `ctx_execute({ file })` rejects paths outside the workspace containment root, including `acp_delegate` output files written under `/tmp/acp-delegate/` (Pi's adapter does not populate `hostRoots`). Read those files with Pi's `read` tool instead.
-  - **Masked `exit=1` soft-fail:** For shell runs with `exitCode === 1` and empty stderr (e.g. stderr redirected via `2>&1` or `2>/dev/null`), `context-mode` still returns `isError: false` (while prepending `exit 1 · <N> B`), which hides those failures from `pi-orchestrator`'s consecutive-failure stall counter. Non-empty stderr on `exit=1` sets `isError: true`.
+  - **Masked `exit=1` soft-fail:** For shell runs with `exitCode === 1` and empty stderr (e.g. stderr redirected via `2>&1` or `2>/dev/null`), `context-mode` returns `isError: false` while prepending `exit 1 · <N> B`. `pi-orchestrator`'s `isToolFailure()` detects leading `exit <N> · ` headers on `ctx_execute` results so consecutive non-zero failures still count toward `/orchestrator-stall-limit` (without interfering with single-turn TDD red runs, since any succeeding edit resets `failures` to `0`).
   - **Storage layout:** Stores one SQLite DB per project under `~/.context-mode/projects/<hash>/context.db` (configurable via `CONTEXT_MODE_DATA_DIR`), rather than per-session DB files.
 
 - **`pi-lsp` & `rtk.ts`:**

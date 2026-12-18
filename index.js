@@ -7,7 +7,6 @@ import {
   EXIT_PLAN_RESULT_TEXT,
   EXIT_PLAN_TOOL,
   INITIAL_STATE,
-  PROTOCOL_PROMPT,
   REVIEW_TOOL,
   REVIEW_TOOL_DESCRIPTION,
   STALL_CUSTOM_TYPE,
@@ -19,6 +18,7 @@ import {
   isToolFailure,
   nextState,
   noticeOnly,
+  protocolPrompt,
 } from './router.js'
 import { createStats } from './stats.js'
 
@@ -104,6 +104,22 @@ function readLimitEnv(name, fallback) {
 
 const formatLimit = limit => (limit === Infinity ? 'unlimited' : String(limit))
 
+function parseBooleanToggle(value) {
+  const normalized = value.trim().toLowerCase()
+  if (['on', 'true', '1', 'yes'].includes(normalized)) return true
+  if (['off', 'false', '0', 'no'].includes(normalized)) return false
+  return undefined
+}
+
+function readBooleanEnv(name, fallback) {
+  const raw = process.env[name]?.trim()
+  if (!raw) return fallback
+  const parsed = parseBooleanToggle(raw)
+  if (parsed !== undefined) return parsed
+  console.warn(`Ignoring invalid ${name}; expected "on" or "off".`)
+  return fallback
+}
+
 function latestBranchState(ctx) {
   return ctx.sessionManager.getBranch().findLast(
     item => item.type === 'custom' && item.customType === 'pi.virtual-model-state' && isOrchestratorProvider(item.data?.provider),
@@ -132,6 +148,7 @@ function hasUnprocessedRound(ctx) {
 export default function orchestrator(pi) {
   let maxAttempts = readLimitEnv('PI_ORCHESTRATOR_MAX_ATTEMPTS', Infinity)
   let stallLimit = readLimitEnv('PI_ORCHESTRATOR_STALL_LIMIT', DEFAULT_STALL_LIMIT)
+  let reviewDelegate = readBooleanEnv('PI_ORCHESTRATOR_REVIEW_DELEGATE', true)
 
   const stats = createStats()
   const policyDenials = new Set()
@@ -211,10 +228,11 @@ export default function orchestrator(pi) {
       return
     }
     pi.setActiveTools([...new Set([...active, EXIT_PLAN_TOOL, REVIEW_TOOL])])
-    if (sections) sections.orchestrator = PROTOCOL_PROMPT
+    const prompt = protocolPrompt({ reviewDelegate })
+    if (sections) sections.orchestrator = prompt
     const forced = event.systemPromptOptions?.forceSystemPrompt
     if (typeof forced === 'string') {
-      const block = `<orchestrator>\n${PROTOCOL_PROMPT}\n</orchestrator>`
+      const block = `<orchestrator>\n${prompt}\n</orchestrator>`
       if (!forced.includes(block)) {
         const trimmed = forced.trimEnd()
         return { systemPrompt: trimmed ? `${trimmed}\n\n${block}` : block }
@@ -414,6 +432,24 @@ export default function orchestrator(pi) {
     () => stallLimit,
     limit => { stallLimit = limit },
   )
+
+  pi.registerCommand('orchestrator-review', {
+    description: 'Toggle planned read-only review delegate passes on large/multi-file changes',
+    async handler(args, ctx) {
+      const input = args.trim()
+      if (!input) {
+        ctx.ui.notify(`Planned review delegate pass: ${reviewDelegate ? 'on' : 'off'}. Use /orchestrator-review <on|off>.`, 'info')
+        return
+      }
+      const next = parseBooleanToggle(input)
+      if (next === undefined) {
+        ctx.ui.notify('Choose on or off; the current setting is unchanged.', 'error')
+        return
+      }
+      reviewDelegate = next
+      ctx.ui.notify(`Planned review delegate pass: ${reviewDelegate ? 'on' : 'off'}`, 'info')
+    },
+  })
 
   const sourceProviders = [...new Set(presetGroups.map(group => group.sourceProvider))]
   const formatSnapshotSummary = snapshot => {
