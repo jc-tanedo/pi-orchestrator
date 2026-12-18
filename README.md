@@ -4,7 +4,7 @@
 
 In [Pi](https://pi.dev/), an orchestrator virtual model splits each coding turn into two phases: a stronger **planner** designs and adapts the approach while editing tools are blocked, and a faster **executor** implements, verifies, and answers you directly—handing back only on blockers or repeated failures.
 
-[Releases](https://github.com/jc-tanedo/pi-orchestrator/releases) · [Quick start](#quick-start) · [Architecture](#architecture) · [Results](#real-world-results) · [Model pairs](#choose-your-pair) · [Commands](#commands-and-configuration) · [Troubleshooting](#troubleshooting)
+[Releases](https://github.com/jc-tanedo/pi-orchestrator/releases) · [Quick start](#quick-start) · [Architecture](#architecture) · [Results](#real-world-results) · [Model pairs](#choose-your-pair) · [Commands](#commands-and-configuration) · [Plugin compatibility](#plugin-compatibility) · [Troubleshooting](#troubleshooting)
 
 > [!WARNING]
 > **Experimental.** Requires Pi 1.10+, Node.js 22, and any logged-in `litellm`, `openai-codex` (ChatGPT Plus/Pro), or `anthropic` (Claude OAuth/API key) provider for built-in pairs (only sets whose backing provider is available are shown). Custom pairs work with any direct models available in Pi.
@@ -151,6 +151,38 @@ For mixed pairs and custom pairs, the selected thinking level acts as both the p
 | `/orchestrator-refresh` | Refresh orchestrator model versions from configured providers (`litellm`, `openai-codex`, `anthropic`). |
 | `PI_ORCHESTRATOR_MAX_ATTEMPTS` | Optional environment variable setting the default per-request handoff cap (positive integer or `unlimited`, default `unlimited`). |
 | `PI_ORCHESTRATOR_STALL_LIMIT` | Optional environment variable setting the default consecutive-failure stall threshold (positive integer or `unlimited`, default `5`). |
+
+## Plugin compatibility
+
+Notes below reflect real-world multi-session behavior when running `pi-orchestrator` alongside common Pi packages and local extensions (particularly on asymmetric pairs such as a stronger/pricier planner with a much cheaper executor).
+
+| Plugin / Extension | Compatibility | Key interaction with `pi-orchestrator` | Recommended handling |
+| --- | --- | --- | --- |
+| **`pi-provider-litellm`** | Full | Standard upstream provider for `orchestrator/*` built-in and custom pairs; injects session affinity headers and tracks budget. | Set `litellm.skills.enabled: false` in Pi `settings.json` if you do not want extra skill tool declarations. |
+| **`billion-context`** | Works (tune recommended) | Provides `acp_delegate*` subagents and an in-process `compress` proxy. Default `compress` cadence (`50000` tokens) rewrites history mid-session on the cheap executor, busting the planner's KV prefix cache back to the static system prompt (`~16k` tokens). Also suppresses Pi threshold/overflow compaction via `session_before_compact`. | Raise `compress.nudgeGrowthTokens` (e.g. `150000`–`180000` on large windows) and set `pi.subagents.displayUsage: "merged"` in `billion-context.json`. |
+| **`context-mode`** *(v2)* | Works (minor caveats; requires Node `>=24.15.0`) | Runs in-process, zero-dependency sandboxed shell/code (`ctx_execute`, `ctx_batch`), FTS5 search (`ctx_search`), `ctx_index`, and `ctx_resume` using built-in `node:sqlite`. Spools oversized `tool_result` outputs and blocks un-ranged `read` on files `>16 KB`. | Prefer upstream `context-mode` (`>=2.2.21`) over the abandoned `pi-context-mode` fork (`1.0.170`). Use `read` instead of `ctx_execute({ file })` for paths outside the project root (such as `/tmp/acp-delegate/`). |
+| **`pi-lsp`** | Full | Appends post-edit LSP diagnostics to `write`/`edit` results and persists `custom:pi-lsp-diagnostics` entries. | Works cleanly with zero routing interference. Configure any missing language servers (e.g. Vue) in `lsp.json`. |
+| **`rtk.ts` (RTK hook)** | Full | Rewrites `bash` commands in `tool_call` via `rtk rewrite` to compress CLI output (including in `acp_delegate` child sessions). | No conflict with `pi-orchestrator`'s edit gate or `ctx_execute`. Keep enabled alongside `context-mode` if you still run raw `bash`. |
+| **`custom-compaction.ts`** | Works (shadowed with `billion-context`) | Summarizes compacted history with a cheaper model (e.g. the executor model). | Active on manual `/compact` and whenever `billion-context` does not own compaction; shadowed on threshold/overflow auto-compaction while `billion-context` is active. |
+| **`pi-cache-optimizer`** | Mostly bypassed on virtual models | Skips skill compression, `<session-overview>` stripping, and affinity headers on native virtual models (`pi.registerVirtualModel()`). Its `prompt_cache_key` fallback targets `openai-completions`, whereas Pi core already owns `prompt_cache_key` on `openai-responses`. | Remove unless you rely on its footer stats, `PI_CACHE_RETENTION=long` 400-gate, Anthropic TTL repair, or zero-price warming for local models (or explicitly test enabling `virtual-rewrite`). |
+
+### Detailed notes & workarounds
+
+- **`billion-context` (`compress` & `acp_delegate`):**
+  - **Asymmetric cache busts:** By default `compress.nudgeGrowthTokens` is a flat `50000` tokens regardless of model context window. On a 272k-token window, `compress` fires around 86k–120k tokens. Because the executor calls `compress` to rewrite history, it invalidates the planner's cached prefix on the very next Plan turn (where uncached input tokens can be ~80× more expensive than executor tokens). Raising `compress.nudgeGrowthTokens` to `150000`–`180000` keeps `compress` reserved for genuinely long sessions.
+  - **Delegate notifications & trailing wakeups:** `pi-orchestrator`'s `isDelegateNotice()` (`router.js`) preserves the active `execute` phase for structured `billion-context:delegate-notification` messages as well as single, batched (`[acp_delegate] N delegates finished (...)`), and recovery-prefixed user envelopes. Setting `pi.subagents.displayUsage: "merged"` folds usage summaries into tool results instead of injecting a separate `— usage summary` user message that can occasionally wake the planner for a redundant trailing turn.
+  - **Compaction suppression:** When `billion-context` owns compaction, its `session_before_compact` hook returns `{ cancel: true }` for `threshold`/`overflow` events, disabling both Pi's built-in compaction and custom compaction extensions. Note that setting `"passthrough": true` alone disables compression without turning off `ownsCompaction()`. If you want `acp_delegate` without `billion-context`'s compression layer, either swap in a standalone subagent extension (such as `billion-context-pi-subagents`) or test `BILI_NATIVE_PI=0`.
+
+- **`context-mode` (upstream `mksglu/context-mode`, v2):**
+  - **Runtime requirement & fork note:** Upstream `context-mode` v2 (`2.2.21+`) runs in-process with zero runtime dependencies (using built-in `node:sqlite`) and hard-enforces **Node `>=24.15.0`** (`NODE_TOO_OLD` on Node 22). The older `pi-context-mode` fork (`1.0.170`) supports Node 22 but is unmaintained and spawns a separate `better-sqlite3` MCP subprocess; when upgrading from `1.x`, update tool references (`ctx_execute_file` → `ctx_execute` with `file`, `ctx_batch_execute` → `ctx_batch`, `ctx_fetch_and_index` → `ctx_index` with `url`) and remove legacy `~/.pi/context-mode/` once verified.
+  - **Un-ranged `read` gating:** In Pi, upstream v2 blocks un-ranged `read` calls on non-media files `>16 KB`, redirecting the model to `ctx_execute` or a ranged `read` (`offset`/`limit`). Oversized `bash` outputs are allowed to run and then spooled/summarized in `tool_result`.
+  - **Project-root confinement:** `ctx_execute({ file })` rejects paths outside the workspace containment root, including `acp_delegate` output files written under `/tmp/acp-delegate/` (Pi's adapter does not populate `hostRoots`). Read those files with Pi's `read` tool instead.
+  - **Masked `exit=1` soft-fail:** For shell runs with `exitCode === 1` and empty stderr (e.g. stderr redirected via `2>&1` or `2>/dev/null`), `context-mode` still returns `isError: false` (while prepending `exit 1 · <N> B`), which hides those failures from `pi-orchestrator`'s consecutive-failure stall counter. Non-empty stderr on `exit=1` sets `isError: true`.
+  - **Storage layout:** Stores one SQLite DB per project under `~/.context-mode/projects/<hash>/context.db` (configurable via `CONTEXT_MODE_DATA_DIR`), rather than per-session DB files.
+
+- **`pi-lsp` & `rtk.ts`:**
+  - `pi-lsp` appends diagnostics as text/custom entries rather than setting `isError: true`, so advisory type diagnostics do not increment `pi-orchestrator`'s stall counter unless a follow-up `type-check` or `build` command fails.
+  - `rtk.ts` only rewrites `bash` tool calls in `tool_call` (it does not alter commands inside `ctx_execute`), and Pi records the original pre-rewrite command in session JSONLs.
 
 ## Troubleshooting
 

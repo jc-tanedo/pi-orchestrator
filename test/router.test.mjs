@@ -364,6 +364,11 @@ test('protocol prompt requires resolving blocking read-only prerequisites in pla
   assert.match(EXIT_PLAN_PLAN_DESCRIPTION, /Resolve blocking read-only prerequisites.*in Plan mode first/i)
 })
 
+test('protocol prompt clarifies read-only external lookups are allowed in plan mode and researcher delegations', () => {
+  assert.match(PROTOCOL_PROMPT, /Read-only external lookups.*are allowed/i)
+  assert.match(PROTOCOL_PROMPT, /do not forbid them when delegating to read-only researchers/i)
+})
+
 test('stats human report omits redundant per-pair section for single-pair requests and includes it for multi-pair requests', () => {
   const stats = createStats()
   stats.route('astra-luna/high', 'plan', true)
