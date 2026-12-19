@@ -1,12 +1,12 @@
 {
   "name": "pi-orchestrator",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "private": true,
   "type": "module",
   "keywords": ["pi-package"],
   "pi": { "extensions": ["./index.js"] },
   "scripts": {
-    "check": "node --check index.js && node --check router.js && node --check config.js && node --check delegates.js && node --check custom-pairs.js && node --check stats.js && node --check test/models.js && node --check test/config.test.mjs && node --check test/delegates.test.mjs && node --check test/router.test.mjs && node --check test/stats.test.mjs && node --check test/rpc.test.mjs",
+    "check": "node --check index.js && node --check router.js && node --check config.js && node --check delegates.js && node --check plugin-settings.js && node --check custom-pairs.js && node --check stats.js && node --check test/models.js && node --check test/config.test.mjs && node --check test/delegates.test.mjs && node --check test/plugin-settings.test.mjs && node --check test/router.test.mjs && node --check test/stats.test.mjs && node --check test/rpc.test.mjs",
     "test": "node --test test/*.test.mjs"
   }
 }

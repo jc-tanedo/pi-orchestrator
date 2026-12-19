@@ -1,3 +1,4 @@
+import { homedir } from 'node:os'
 import { Type } from 'typebox'
 import { getAgentDir } from '@earendil-works/pi-coding-agent'
 import {
@@ -10,6 +11,7 @@ import {
 } from './config.js'
 import { directModels, registerCustomPairs } from './custom-pairs.js'
 import { createDelegateTracker } from './delegates.js'
+import { applyPluginTuning, formatTuningSummary, planPluginTuning } from './plugin-settings.js'
 import {
   DEFAULT_STALL_LIMIT,
   EXECUTOR_EFFORTS,
@@ -94,6 +96,11 @@ function versionedFamily(snapshot, sourceProvider, family) {
 }
 
 const shortModelLabel = key => key.split('/').filter(Boolean).at(-1) ?? key
+
+function minPositive(...values) {
+  const valid = values.filter(value => typeof value === 'number' && Number.isFinite(value) && value > 0)
+  return valid.length ? Math.min(...valid) : undefined
+}
 
 function latestBranchState(ctx) {
   return ctx.sessionManager.getBranch().findLast(
@@ -334,18 +341,24 @@ export default function orchestrator(pi) {
     return snapshot
   }
 
-  function registerPairs(definitions) {
+  function registerPairs(definitions, directRegistry) {
     for (const { virtualProvider = 'orchestrator', sourceProvider = 'litellm', id, planner, executor, name } of definitions) {
-      pairPlanners.set(`${virtualProvider}:${id}`, { sourceProvider, planner, custom: Boolean(name) })
+      pairPlanners.set(`${virtualProvider}:${id}`, { sourceProvider, planner, executor, custom: Boolean(name) })
       const plannerLabel = name ? shortModelLabel(planner) : versionedFamily(modelSnapshot, sourceProvider, planner)
       const executorLabel = name ? shortModelLabel(executor) : versionedFamily(modelSnapshot, sourceProvider, executor)
       const pairLabel = plannerLabel + ' → ' + executorLabel
       const sameModel = !name && planner === executor
+      const plannerInfo = name ? directRegistry?.get(planner) : modelSnapshot.get(snapshotKey(sourceProvider, planner))?.model
+      const executorInfo = name ? directRegistry?.get(executor) : modelSnapshot.get(snapshotKey(sourceProvider, executor))?.model
+      const contextWindow = minPositive(plannerInfo?.contextWindow, executorInfo?.contextWindow)
+      const maxTokens = minPositive(plannerInfo?.maxTokens, executorInfo?.maxTokens)
       pi.registerVirtualModel({
         provider: virtualProvider,
         id,
         name: name ? `${name} (${pairLabel})` : pairLabel,
         thinkingLevels: sameModel ? [...sameModelPresets.keys()] : ['low', 'medium', 'high', 'xhigh', 'max'],
+        ...(contextWindow ? { contextWindow } : {}),
+        ...(maxTokens ? { maxTokens } : {}),
         route(request, ctx) {
           const models = name ? directModels(ctx) : modelSnapshot
           const resolveModel = family => {
@@ -443,9 +456,10 @@ export default function orchestrator(pi) {
 
   const reservedIds = [...new Set([...gptPairs, ...anthropicPairs].map(pairId))]
   syncBuiltInModels(modelSnapshot, false)
-  registerCustomPairs(pi, reservedIds, pair => registerPairs([pair]))
+  const customPairs = registerCustomPairs(pi, reservedIds, (pair, ctx) => registerPairs([pair], ctx ? directModels(ctx) : undefined))
   pi.on('session_start', (_event, ctx) => {
     syncBuiltInModels(resolveModels(ctx.modelRegistry), true)
+    customPairs.sync(ctx)
     updateStatus(ctx)
   })
 
@@ -565,6 +579,94 @@ export default function orchestrator(pi) {
     },
   })
 
+  function collectModelLimits(ctx) {
+    const direct = directModels(ctx)
+    const resolvePairModel = (info, family) => (info.custom
+      ? direct.get(family)
+      : modelSnapshot.get(snapshotKey(info.sourceProvider, family))?.model)
+    const byModel = new Map()
+    const record = (model, capWindow) => {
+      if (!model?.baseUrl || !model?.id) return
+      const contextWindow = minPositive(model.contextWindow, capWindow)
+      if (!contextWindow) return
+      const maxTokens = minPositive(model.maxTokens)
+      const key = `${model.baseUrl}\0${model.id}`
+      const existing = byModel.get(key)
+      byModel.set(key, {
+        baseUrl: model.baseUrl,
+        id: model.id,
+        contextWindow: minPositive(existing?.contextWindow, contextWindow),
+        maxTokens: minPositive(existing?.maxTokens, maxTokens),
+      })
+    }
+
+    for (const entry of modelSnapshot.values()) record(entry.model)
+    for (const info of pairPlanners.values()) {
+      if (!info.custom) continue
+      record(resolvePairModel(info, info.planner))
+      record(resolvePairModel(info, info.executor))
+    }
+    if (selected(ctx)) {
+      const activeInfo = pairPlanners.get(`${ctx.model.provider}:${ctx.model.id}`)
+      if (activeInfo) {
+        const plannerModel = resolvePairModel(activeInfo, activeInfo.planner)
+        const executorModel = resolvePairModel(activeInfo, activeInfo.executor)
+        const pairWindow = minPositive(plannerModel?.contextWindow, executorModel?.contextWindow)
+        if (pairWindow) {
+          record(plannerModel, pairWindow)
+          record(executorModel, pairWindow)
+        }
+      }
+    }
+    return [...byModel.values()]
+  }
+
+  pi.registerCommand('orchestrator-tune-plugins', {
+    description: 'Check or apply recommended settings for compatible plugins (optional: check | apply)',
+    async handler(args, ctx) {
+      const mode = args.trim().toLowerCase()
+      if (!['', 'check', 'dry-run', '--dry-run', 'apply', 'yes', '--yes'].includes(mode)) {
+        ctx.ui.notify('Use /orchestrator-tune-plugins [check|apply].', 'error')
+        return
+      }
+      const activeTools = [
+        ...pi.getActiveTools(),
+        ...pi.getAllTools().filter(tool => tool.exposure !== 'hidden').map(tool => tool.name),
+      ]
+      const plan = planPluginTuning({
+        agentDir,
+        homeDir: process.env.HOME || homedir(),
+        activeTools,
+        modelLimits: collectModelLimits(ctx),
+      })
+      const summary = formatTuningSummary(plan)
+      const isCheck = ['check', 'dry-run', '--dry-run'].includes(mode)
+      if (!plan.changes.length) {
+        const prefix = plan.errors.length ? 'Could not inspect all plugin configs.' : 'Plugin settings already match recommendations.'
+        ctx.ui.notify(summary ? `${prefix}\n${summary}` : prefix, plan.errors.length ? 'error' : 'info')
+        return
+      }
+      if (isCheck) {
+        ctx.ui.notify(`Recommended plugin settings:\n${summary}`, plan.errors.length ? 'error' : 'info')
+        return
+      }
+      const autoApply = ['apply', 'yes', '--yes'].includes(mode)
+      if (!autoApply && !await ctx.ui.confirm('Apply recommended plugin settings?', summary)) {
+        ctx.ui.notify('No plugin settings were changed.', 'info')
+        return
+      }
+      const result = applyPluginTuning(plan)
+      const header = result.writtenPaths.length
+        ? `Updated ${result.writtenPaths.length} file(s) (${plan.changes.length} setting(s)). Run /reload or start a new session for Pi settings to take effect.`
+        : 'No plugin settings were updated.'
+      const tail = [
+        ...result.advisories.map(advisory => `Advisory: ${advisory}`),
+        ...result.errors.map(error => `Error: ${error}`),
+      ].join('\n')
+      ctx.ui.notify(tail ? `${header}\n${tail}` : header, result.errors.length ? 'error' : 'info')
+    },
+  })
+
   const sourceProviders = [...new Set(presetGroups.map(group => group.sourceProvider))]
   const formatSnapshotSummary = snapshot => {
     const byProvider = new Map()
@@ -605,6 +707,7 @@ export default function orchestrator(pi) {
         return
       }
       syncBuiltInModels(nextSnapshot, true)
+      customPairs.sync(ctx)
       const versions = formatSnapshotSummary(nextSnapshot)
       ctx.ui.notify(versions ? 'Orchestrator models refreshed: ' + versions : 'Orchestrator models refreshed: none available.', 'info')
     },

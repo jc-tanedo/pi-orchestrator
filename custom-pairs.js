@@ -32,8 +32,8 @@ export function directModels(ctx) {
 export function registerCustomPairs(pi, reserved, register) {
   const directory = join(getAgentDir(), 'orchestrator-pairs')
   const saved = new Map()
-  function publish(pair) {
-    register(pair)
+  function publish(pair, ctx) {
+    register(pair, ctx)
     saved.set(pair.id, pair)
   }
 
@@ -83,7 +83,7 @@ export function registerCustomPairs(pi, reserved, register) {
       return ctx.ui.notify('Cannot save pair: ' + error.message, 'error')
     }
     try {
-      publish(pair)
+      publish(pair, ctx)
     } catch (error) {
       return ctx.ui.notify(`Pair saved, but cannot register it in this session: ${error.message}`, 'error')
     }
@@ -111,7 +111,7 @@ export function registerCustomPairs(pi, reserved, register) {
       return ctx.ui.notify('Cannot rename pair: ' + error.message, 'error')
     }
     try {
-      publish(updated)
+      publish(updated, ctx)
     } catch (error) {
       return ctx.ui.notify(`Pair renamed on disk, but cannot register it in this session: ${error.message}`, 'error')
     }
@@ -171,4 +171,10 @@ export function registerCustomPairs(pi, reserved, register) {
       else if (action === 'Delete') await deletePair(ctx, pair)
     },
   })
+
+  return {
+    sync(ctx) {
+      for (const pair of saved.values()) register(pair, ctx)
+    },
+  }
 }

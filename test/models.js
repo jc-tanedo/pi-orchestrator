@@ -132,8 +132,8 @@ export default function fakeModels(pi) {
       reasoning: true,
       thinkingLevelMap: { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' },
       input: ['text'],
-      contextWindow: 128000,
-      maxTokens: 4096,
+      contextWindow: id.includes('sol') ? 500000 : 272000,
+      maxTokens: id.includes('luna') ? 64000 : 128000,
       cost: costFor(id),
     })),
     streamSimple(model, context, options) {

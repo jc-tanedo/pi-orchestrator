@@ -1111,3 +1111,102 @@ test('custom pairs support rename and delete including when currently selected',
   assert.deepEqual(readdirSync(join(home, 'agent', 'orchestrator-pairs')), [])
   assert.equal(notices.some(n => /Deleted orchestrator\/beta-team/i.test(n)), true)
 })
+
+test('orchestrator-tune-plugins checks, confirms, and applies recommended plugin settings idempotently', async t => {
+  const home = temporaryHome('orchestrator-tune-rpc-')
+  const agentDir = join(home, 'agent')
+  const biliDir = join(home, '.config', 'billion-context')
+  mkdirSync(agentDir, { recursive: true })
+  mkdirSync(biliDir, { recursive: true })
+  writeFileSync(join(agentDir, 'settings.json'), JSON.stringify({
+    packages: [
+      '/opt/paseo-pi/node_modules/pi-provider-litellm',
+      '/opt/paseo-pi/node_modules/billion-context',
+      '/opt/paseo-pi/node_modules/context-mode',
+    ],
+    compaction: { enabled: true },
+  }, null, 2))
+  writeFileSync(join(biliDir, 'billion-context.json'), JSON.stringify({
+    compress: { nudgeGrowthTokens: 50000 },
+  }, null, 2))
+
+  const notices = []
+  const confirms = [false, true]
+  const rpc = session(t, [], {
+    home,
+    notify: msg => notices.push(msg),
+    dialog(event) {
+      assert.equal(event.method, 'confirm')
+      return confirms.shift()
+    },
+  })
+
+  await rpc('prompt', { message: '/orchestrator-tune-plugins badarg' })
+  assert.match(notices.at(-1), /Use \/orchestrator-tune-plugins \[check\|apply\]/)
+
+  // Dry-run check leaves files untouched
+  await rpc('prompt', { message: '/orchestrator-tune-plugins check' })
+  assert.match(notices.at(-1), /Recommended plugin settings:/)
+  assert.match(notices.at(-1), /compaction\.enabled/)
+  assert.equal(JSON.parse(readFileSync(join(agentDir, 'settings.json'), 'utf8')).compaction.enabled, true)
+
+  // Declining confirmation leaves files untouched
+  await rpc('prompt', { message: '/orchestrator-tune-plugins' })
+  assert.match(notices.at(-1), /No plugin settings were changed/)
+  assert.equal(JSON.parse(readFileSync(join(agentDir, 'settings.json'), 'utf8')).compaction.enabled, true)
+
+  // Accepting confirmation writes recommended settings
+  await rpc('prompt', { message: '/orchestrator-tune-plugins' })
+  assert.match(notices.at(-1), /Updated 2 file\(s\)/)
+  const settings = JSON.parse(readFileSync(join(agentDir, 'settings.json'), 'utf8'))
+  assert.equal(settings.compaction.enabled, false)
+  assert.equal(settings.litellm.skills.enabled, false)
+  assert.deepEqual(settings.contextMode.excludeTools, ['codemode'])
+  const bili = JSON.parse(readFileSync(join(biliDir, 'billion-context.json'), 'utf8'))
+  assert.equal(bili.compress.nudgeGrowthTokens, 130000)
+  assert.equal(bili.pi.subagents.displayUsage, 'merged')
+
+  // Second run reports already optimal
+  await rpc('prompt', { message: '/orchestrator-tune-plugins apply' })
+  assert.match(notices.at(-1), /already match recommendations/i)
+})
+
+test('virtual pairs expose the lower contextWindow and maxTokens of their backing models and sync to billion-context', async t => {
+  const home = temporaryHome('orchestrator-window-limits-')
+  const agentDir = join(home, 'agent')
+  const biliDir = join(home, '.config', 'billion-context')
+  mkdirSync(agentDir, { recursive: true })
+  mkdirSync(biliDir, { recursive: true })
+  writeFileSync(join(agentDir, 'settings.json'), JSON.stringify({
+    packages: ['/opt/paseo-pi/node_modules/billion-context'],
+    compaction: { enabled: false },
+  }, null, 2))
+  writeFileSync(join(biliDir, 'billion-context.json'), JSON.stringify({
+    providers: {},
+    compress: { nudgeGrowthTokens: 130000 },
+    pi: { subagents: { displayUsage: 'merged' } },
+  }, null, 2))
+
+  const rpc = session(t, [], { home, extra: true })
+  const { models } = await rpc('get_available_models')
+  // astra (272k / 128k) + luna (272k / 64k) => 272k / 64k
+  const astraLuna = models.find(m => m.provider === 'orchestrator' && m.id === 'astra-luna')
+  assert.equal(astraLuna.contextWindow, 272000)
+  assert.equal(astraLuna.maxTokens, 64000)
+  // astra (272k / 128k) + sol (500k / 128k) => min contextWindow = 272k, maxTokens = 128k
+  const astraSol = models.find(m => m.provider === 'orchestrator' && m.id === 'astra-sol')
+  assert.equal(astraSol.contextWindow, 272000)
+  assert.equal(astraSol.maxTokens, 128000)
+  // sol (500k / 128k) + luna (272k / 64k) => min contextWindow = 272k, maxTokens = 64k
+  const solLuna = models.find(m => m.provider === 'orchestrator' && m.id === 'sol-luna')
+  assert.equal(solLuna.contextWindow, 272000)
+  assert.equal(solLuna.maxTokens, 64000)
+
+  // Selecting astra-sol (272k vs 500k) and running /orchestrator-tune-plugins apply caps sol to 272k (the lower of the pair)
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-sol' })
+  await rpc('prompt', { message: '/orchestrator-tune-plugins apply' })
+  const bili = JSON.parse(readFileSync(join(biliDir, 'billion-context.json'), 'utf8'))
+  const providerModels = bili.providers['https://unused.invalid']?.models ?? {}
+  assert.equal(providerModels['chatgpt/gpt-6.10-astra']?.context, 272000)
+  assert.equal(providerModels['chatgpt/gpt-6.10-sol']?.context, 272000)
+})

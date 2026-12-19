@@ -35,7 +35,8 @@ All routing state is pure and stored on Pi's session branch via `pi.virtual-mode
 | `router.js` | Two-phase state transitions, `commandFailures` thrash detection, tool-aware static protocol prompt, plan-mode edit gate, effort capping, failure/stall helpers, and ACP delegate-notice detection. |
 | `config.js` | Atomic `<agentDir>/orchestrator.json` (`schemaVersion: 1`) persistence, parsing, and env > file > default resolution. |
 | `delegates.js` | Pending background `acp_delegate` tracker and block-once guard for `request_plan_review` and pre-gate `reviewer` passes. |
-| `index.js` | Pi extension registration: `exit_plan_mode`, `request_plan_review`, virtual model pairs, branch state lookup, live status bar, hooks, and slash commands (including `/orchestrator-replan`). |
+| `plugin-settings.js` | Detection and atomic application of recommended compatibility settings for companion Pi plugins (`/orchestrator-tune-plugins`). |
+| `index.js` | Pi extension registration: `exit_plan_mode`, `request_plan_review`, virtual model pairs, branch state lookup, live status bar, hooks, and slash commands (including `/orchestrator-replan` and `/orchestrator-tune-plugins`). |
 | `custom-pairs.js` | Persistent custom pairs in `<agentDir>/orchestrator-pairs/` plus `/orchestrator-create` and `/orchestrator-pairs` (edit, rename, delete). |
 | `stats.js` | Request and session metrics (`plan` / `execute` phases, cost/savings, split escalation counts, effort breakdown, branch hydration, and JSON/text reporting). |
 
