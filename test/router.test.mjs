@@ -492,6 +492,14 @@ test('nextState and stallReason detect edit-fail command thrash loops while keep
   assert.equal(stallReason(nearConsec, [{ toolCallId: 'f2', toolName: 'read', isError: true }], denials, true, 2), 'consecutive')
 })
 
+test('executor guidance gives the Pi bash timeout in seconds with a ten-minute example', () => {
+  for (const prompt of [protocolPrompt(), protocolPrompt({ hasDelegateTool: false })]) {
+    const execute = prompt.split('- Execute mode:')[1]
+    assert.match(execute, /\bbash\b.*\btimeout\b.*\bseconds\b/i)
+    assert.match(execute, /timeout: 600\b.*10 minutes/i)
+  }
+})
+
 test('protocolPrompt adapts statically to available delegate, codemode, and ctx_search tools', () => {
   const minimal = protocolPrompt({
     reviewDelegate: true,
