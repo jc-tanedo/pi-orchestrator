@@ -426,6 +426,18 @@ test('protocolPrompt orders review delegates before slow full-suite gates and qu
   assert.match(disabledPrompt, /query any truncated command output via its retrieval handle.*ctx_search.*instead of re-running/i)
 })
 
+test('protocolPrompt requires waiting on pre-gate reviewers, unbiased review briefs, and local fixes for one-off probe typos', () => {
+  const defaultPrompt = protocolPrompt()
+  assert.match(defaultPrompt, /wait for a pre-gate review pass to finish.*rather than starting the gated build, launch, or slow suite/i)
+  assert.match(defaultPrompt, /brief the reviewer with the plan's requirements and target files rather than your own unverified assumptions/i)
+  assert.match(defaultPrompt, /fix obvious syntax, regex, or CLI flag typos in your own one-off probe commands locally before escalating/i)
+
+  const disabledPrompt = protocolPrompt({ reviewDelegate: false })
+  assert.doesNotMatch(disabledPrompt, /wait for a pre-gate review pass to finish/i)
+  assert.doesNotMatch(disabledPrompt, /brief the reviewer with the plan's requirements/i)
+  assert.match(disabledPrompt, /fix obvious syntax, regex, or CLI flag typos in your own one-off probe commands locally before escalating/i)
+})
+
 test('stats human report omits redundant per-pair section for single-pair requests and includes it for multi-pair requests', () => {
   const stats = createStats()
   stats.route('astra-luna/high', 'plan', true)
