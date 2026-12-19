@@ -157,7 +157,7 @@ For mixed pairs and custom pairs, the selected thinking level acts as both the p
 ### Configuration options: pros and cons
 
 - **Planned review delegate pass (`/orchestrator-review <on|off>` · `PI_ORCHESTRATOR_REVIEW_DELEGATE`, default `on`):**
-  - *When `on` (default):* Plan mode includes a single read-only `reviewer` delegate pass (checking `git diff` against the plan's requirements and invariants) as part of final verification on large or multi-file changes.
+  - *When `on` (default):* Plan mode includes a single read-only `reviewer` delegate pass (checking `git diff` against the plan's requirements and invariants) before slow full-suite verification gates on large or multi-file changes.
   - **Pros:** Catches design bugs, subtle regressions, and dropped plan requirements in a clean context for a fraction of the cost of a full planner post-execution review (`~$0.05–$0.25` vs `~$0.40–$0.75+` on a large main-session prefix).
   - **Cons:** Adds one delegate turn (~30–90s) and delegate token cost on large/multi-file tasks; requires a subagent extension (such as `billion-context` `acp_delegate`) to have effect; toggling `/orchestrator-review` mid-session changes the static `orchestrator` prompt section on the next turn (one-time prefix cache miss on that switch).
   - *When `off`:* Disables planned and executor-initiated review delegate passes unless you explicitly ask—faster and cheaper for rapid iteration or when you prefer reviewing diffs yourself.

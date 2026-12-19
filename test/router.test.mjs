@@ -414,6 +414,18 @@ test('protocolPrompt toggles planned reviewer delegate pass and enforces pre-rep
   assert.match(disabledPrompt, /verify every planned requirement and final-reply caveat is covered/i)
 })
 
+test('protocolPrompt orders review delegates before slow full-suite gates and queries truncated output handles', () => {
+  const defaultPrompt = protocolPrompt()
+  assert.match(defaultPrompt, /reviewer delegate pass.*before running slow full-suite verification gates/i)
+  assert.match(defaultPrompt, /run the review pass before slow full-suite verification gates/i)
+  assert.match(defaultPrompt, /query any truncated command output via its retrieval handle.*ctx_search.*instead of re-running/i)
+
+  const disabledPrompt = protocolPrompt({ reviewDelegate: false })
+  assert.doesNotMatch(disabledPrompt, /before running slow full-suite verification gates/i)
+  assert.doesNotMatch(disabledPrompt, /run the review pass before slow full-suite verification gates/i)
+  assert.match(disabledPrompt, /query any truncated command output via its retrieval handle.*ctx_search.*instead of re-running/i)
+})
+
 test('stats human report omits redundant per-pair section for single-pair requests and includes it for multi-pair requests', () => {
   const stats = createStats()
   stats.route('astra-luna/high', 'plan', true)
