@@ -90,12 +90,70 @@ export function registerCustomPairs(pi, reserved, register) {
     ctx.ui.notify('Saved orchestrator/' + id + '. Select it with /model.', 'info')
   }
 
+  async function renamePair(ctx, existing) {
+    const name = (await ctx.ui.input('New pair name', existing.name))?.trim()
+    if (name === undefined) return
+    const id = pairId(name)
+    if (!id) return ctx.ui.notify('Use 1-64 letters, digits, spaces, underscores or hyphens, starting with a letter or digit.', 'error')
+    if (id !== existing.id && (reserved.includes(id) || saved.has(id))) {
+      return ctx.ui.notify('Pair name already in use: ' + id, 'error')
+    }
+    if (name === existing.name && id === existing.id) {
+      return ctx.ui.notify('Pair name unchanged.', 'info')
+    }
+    if (!await ctx.ui.confirm('Rename ' + existing.name + '?', name + ' (orchestrator/' + id + ')')) return
+    const updated = { ...existing, id, name }
+    const nextPath = join(directory, id + '.json')
+    try {
+      mkdirSync(directory, { recursive: true, mode: 0o700 })
+      atomicWrite(nextPath, updated, id !== existing.id)
+    } catch (error) {
+      return ctx.ui.notify('Cannot rename pair: ' + error.message, 'error')
+    }
+    try {
+      publish(updated)
+    } catch (error) {
+      return ctx.ui.notify(`Pair renamed on disk, but cannot register it in this session: ${error.message}`, 'error')
+    }
+    if (id !== existing.id) {
+      if (ctx.model?.provider === 'orchestrator' && ctx.model?.id === existing.id) {
+        const replacement = ctx.modelRegistry.find('orchestrator', id)
+        if (replacement) await pi.setModel(replacement)
+      }
+      pi.unregisterVirtualModel('orchestrator', existing.id)
+      saved.delete(existing.id)
+      try {
+        unlinkSync(join(directory, existing.id + '.json'))
+      } catch (error) {
+        if (error.code !== 'ENOENT') console.warn(`Cannot remove old pair file ${existing.id}.json: ${error.message}`)
+      }
+    }
+    ctx.ui.notify('Renamed to orchestrator/' + id + '.', 'info')
+  }
+
+  async function deletePair(ctx, existing) {
+    if (!await ctx.ui.confirm('Delete ' + existing.name + '?', 'Removes orchestrator/' + existing.id)) return
+    if (ctx.model?.provider === 'orchestrator' && ctx.model?.id === existing.id) {
+      const models = directModels(ctx)
+      const fallback = models.get(existing.planner) ?? models.values().next().value
+      if (fallback) await pi.setModel(fallback)
+    }
+    pi.unregisterVirtualModel('orchestrator', existing.id)
+    saved.delete(existing.id)
+    try {
+      unlinkSync(join(directory, existing.id + '.json'))
+    } catch (error) {
+      if (error.code !== 'ENOENT') return ctx.ui.notify('Cannot delete pair file: ' + error.message, 'error')
+    }
+    ctx.ui.notify('Deleted orchestrator/' + existing.id + '.', 'info')
+  }
+
   pi.registerCommand('orchestrator-create', {
     description: 'Create a named planner and executor pair',
     handler: (_args, ctx) => configure(ctx),
   })
   pi.registerCommand('orchestrator-pairs', {
-    description: 'List and edit custom planner and executor pairs',
+    description: 'List, edit, rename, or delete custom planner and executor pairs',
     async handler(_args, ctx) {
       if (!saved.size) return ctx.ui.notify('No custom pairs. Use /orchestrator-create.', 'info')
       const models = directModels(ctx)
@@ -104,8 +162,13 @@ export function registerCustomPairs(pi, reserved, register) {
       for (const pair of saved.values()) {
         entries.set(pair.name + ': ' + label(pair.planner) + ' -> ' + label(pair.executor), pair)
       }
-      const choice = await ctx.ui.select('Custom pairs - select to edit', [...entries.keys()])
-      if (entries.has(choice)) await configure(ctx, entries.get(choice))
+      const choice = await ctx.ui.select('Custom pairs - select a pair', [...entries.keys()])
+      const pair = entries.get(choice)
+      if (!pair) return
+      const action = await ctx.ui.select(pair.name, ['Edit models', 'Rename', 'Delete'])
+      if (action === 'Edit models') await configure(ctx, pair)
+      else if (action === 'Rename') await renamePair(ctx, pair)
+      else if (action === 'Delete') await deletePair(ctx, pair)
     },
   })
 }

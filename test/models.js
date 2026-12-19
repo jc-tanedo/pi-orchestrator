@@ -23,6 +23,77 @@ export default function fakeModels(pi) {
     },
   })
 
+  if (process.env.CONTEXT_SEARCH === '1') {
+    pi.registerTool({
+      name: 'ctx_search',
+      label: 'Context Search',
+      description: 'Scripted Context Mode search',
+      parameters: { type: 'object', properties: { queries: { type: 'array', items: { type: 'string' } } } },
+      async execute() {
+        return { content: [{ type: 'text', text: 'matched summary' }] }
+      },
+    })
+  }
+
+  if (process.env.DELEGATE_TOOLS === '1') {
+    pi.on('session_start', () => {
+      let delegateSeq = 0
+      pi.registerTool({
+        name: 'acp_delegate',
+        label: 'ACP Delegate',
+        description: 'Scripted background delegate',
+        parameters: {
+          type: 'object',
+          properties: {
+            agent: { type: 'string' },
+            task: { type: 'string' },
+            async: { type: 'boolean' },
+            runId: { type: 'string' },
+          },
+        },
+        async execute(_id, { agent = 'reviewer', task = '', async: isAsync = true, runId }) {
+          const id = runId ?? `del_mock_${++delegateSeq}`
+          const status = isAsync ? 'running' : 'completed'
+          return {
+            content: [{ type: 'text', text: `Delegated to **${agent}** (runId \`${id}\`).\nStatus: ${status}.` }],
+            details: { kind: 'delegate', agent, runId: id, task, status },
+          }
+        },
+      })
+      pi.registerTool({
+        name: 'acp_delegate_wait',
+        label: 'ACP Delegate Wait',
+        description: 'Scripted delegate wait',
+        parameters: {
+          type: 'object',
+          properties: {
+            runId: { type: 'string' },
+            timeout: { type: 'number' },
+            status: { type: 'string' },
+          },
+        },
+        async execute(_id, { runId, status = 'completed' }) {
+          return {
+            content: [{ type: 'text', text: status === 'running' ? `Wait timed out — delegate \`${runId}\` is still running.` : `Delegate \`${runId}\` ${status}.` }],
+            details: { kind: 'delegate', runId, status },
+          }
+        },
+      })
+      pi.registerTool({
+        name: 'acp_delegate_cancel',
+        label: 'ACP Delegate Cancel',
+        description: 'Scripted delegate cancel',
+        parameters: { type: 'object', properties: { runId: { type: 'string' } } },
+        async execute(_id, { runId }) {
+          return {
+            content: [{ type: 'text', text: `Cancelled delegate \`${runId}\`.` }],
+            details: { kind: 'delegate', runId, status: 'cancelled' },
+          }
+        },
+      })
+    })
+  }
+
   const modelIds = [
     'gpt-6.3-astra', 'gpt-6.9-astra', 'gpt-6.10-astra', 'gpt-7.0-astra-preview',
     'gpt-6.2-sol', 'gpt-6.10-sol', 'gpt-7.0-sol-experimental',
@@ -40,6 +111,14 @@ export default function fakeModels(pi) {
       ]
     : []
 
+  const priced = process.env.MODEL_COSTS === '1'
+  const costFor = id => {
+    if (!priced) return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+    if (id.includes('astra')) return { input: 10, output: 30, cacheRead: 1, cacheWrite: 12.5 }
+    if (id.includes('luna')) return { input: 0.5, output: 1.5, cacheRead: 0.05, cacheWrite: 0.625 }
+    return { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 }
+  }
+
   const registerProvider = (provider = 'litellm', ids = [
     ...modelIds.map(id => 'chatgpt/' + id),
     ...(provider === 'litellm' ? litellmClaudeIds : []),
@@ -55,7 +134,7 @@ export default function fakeModels(pi) {
       input: ['text'],
       contextWindow: 128000,
       maxTokens: 4096,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      cost: costFor(id),
     })),
     streamSimple(model, context, options) {
       const stream = createAssistantMessageEventStream()
@@ -78,6 +157,13 @@ export default function fakeModels(pi) {
         name: action.name,
         arguments: action.args,
       }))]
+      const usageInput = priced ? 10_000 : 1
+      const usageOutput = priced ? 1_000 : 1
+      const usageCacheRead = priced ? 30_000 : 3
+      const rates = model.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+      const inputCost = (rates.input * usageInput) / 1e6
+      const outputCost = (rates.output * usageOutput) / 1e6
+      const cacheReadCost = (rates.cacheRead * usageCacheRead) / 1e6
       const message = {
         role: 'assistant',
         api: model.api,
@@ -85,8 +171,13 @@ export default function fakeModels(pi) {
         model: model.id,
         content,
         usage: {
-          input: 1, output: 1, reasoning: 1, totalTokens: 5, cacheRead: 3, cacheWrite: 0,
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          input: usageInput, output: usageOutput, reasoning: 1,
+          totalTokens: usageInput + usageOutput + usageCacheRead + 1,
+          cacheRead: usageCacheRead, cacheWrite: 0,
+          cost: {
+            input: inputCost, output: outputCost, cacheRead: cacheReadCost, cacheWrite: 0,
+            total: inputCost + outputCost + cacheReadCost,
+          },
         },
         stopReason: actions.length ? 'toolUse' : 'stop',
         timestamp: Date.now(),
@@ -131,6 +222,17 @@ export default function fakeModels(pi) {
     description: 'Start a continuation without a new user message',
     async handler() {
       pi.sendMessage({ customType: 'test-continue', content: 'Continue.', display: false }, { triggerTurn: true })
+    },
+  })
+
+  pi.registerCommand('test-seed-execute', {
+    description: 'Seed an execute-phase virtual model state entry to simulate reload mid-execute',
+    async handler(_args, ctx) {
+      pi.appendEntry('pi.virtual-model-state', {
+        provider: ctx.model.provider,
+        modelId: ctx.model.id,
+        state: { phase: 'execute', failures: 0, handoffs: 1 },
+      })
     },
   })
 }

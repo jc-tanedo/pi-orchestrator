@@ -1,5 +1,15 @@
 import { Type } from 'typebox'
+import { getAgentDir } from '@earendil-works/pi-coding-agent'
+import {
+  formatLimit,
+  loadConfig,
+  parseBooleanToggle,
+  parsePositiveLimit,
+  resolveSettings,
+  saveConfig,
+} from './config.js'
 import { directModels, registerCustomPairs } from './custom-pairs.js'
+import { createDelegateTracker } from './delegates.js'
 import {
   DEFAULT_STALL_LIMIT,
   EXECUTOR_EFFORTS,
@@ -13,12 +23,12 @@ import {
   blockReason,
   capThinkingLevel,
   exitPlanEffort,
-  isStallRound,
   isStandaloneHandoff,
   isToolFailure,
   nextState,
   noticeOnly,
   protocolPrompt,
+  stallReason,
 } from './router.js'
 import { createStats } from './stats.js'
 
@@ -85,41 +95,6 @@ function versionedFamily(snapshot, sourceProvider, family) {
 
 const shortModelLabel = key => key.split('/').filter(Boolean).at(-1) ?? key
 
-function parsePositiveLimit(value) {
-  const normalized = value.trim().toLowerCase()
-  if (normalized === 'unlimited') return Infinity
-  if (!/^[1-9]\d*$/.test(normalized)) return undefined
-  const limit = Number(normalized)
-  return Number.isSafeInteger(limit) ? limit : undefined
-}
-
-function readLimitEnv(name, fallback) {
-  const raw = process.env[name]?.trim()
-  if (!raw) return fallback
-  const parsed = parsePositiveLimit(raw)
-  if (parsed !== undefined) return parsed
-  console.warn(`Ignoring invalid ${name}; expected a positive integer or "unlimited".`)
-  return fallback
-}
-
-const formatLimit = limit => (limit === Infinity ? 'unlimited' : String(limit))
-
-function parseBooleanToggle(value) {
-  const normalized = value.trim().toLowerCase()
-  if (['on', 'true', '1', 'yes'].includes(normalized)) return true
-  if (['off', 'false', '0', 'no'].includes(normalized)) return false
-  return undefined
-}
-
-function readBooleanEnv(name, fallback) {
-  const raw = process.env[name]?.trim()
-  if (!raw) return fallback
-  const parsed = parseBooleanToggle(raw)
-  if (parsed !== undefined) return parsed
-  console.warn(`Ignoring invalid ${name}; expected "on" or "off".`)
-  return fallback
-}
-
 function latestBranchState(ctx) {
   return ctx.sessionManager.getBranch().findLast(
     item => item.type === 'custom' && item.customType === 'pi.virtual-model-state' && isOrchestratorProvider(item.data?.provider),
@@ -146,25 +121,67 @@ function hasUnprocessedRound(ctx) {
 }
 
 export default function orchestrator(pi) {
-  let maxAttempts = readLimitEnv('PI_ORCHESTRATOR_MAX_ATTEMPTS', Infinity)
-  let stallLimit = readLimitEnv('PI_ORCHESTRATOR_STALL_LIMIT', DEFAULT_STALL_LIMIT)
-  let reviewDelegate = readBooleanEnv('PI_ORCHESTRATOR_REVIEW_DELEGATE', true)
+  const agentDir = getAgentDir()
+  let { maxAttempts, stallLimit, reviewDelegate } = resolveSettings({
+    persisted: loadConfig(agentDir),
+    defaults: { maxAttempts: Infinity, stallLimit: DEFAULT_STALL_LIMIT, reviewDelegate: true },
+  })
+  const persistSetting = patch => {
+    try {
+      saveConfig(agentDir, patch)
+    } catch (error) {
+      console.warn(`Cannot save orchestrator config: ${error.message}`)
+    }
+  }
 
   const stats = createStats()
+  const delegates = createDelegateTracker()
   const policyDenials = new Set()
   let requestActive = false
   let modelSnapshot = new Map()
+  const pairPlanners = new Map()
 
   const resetRunState = () => { requestActive = false }
+  const hasTool = name => pi.getActiveTools().includes(name)
+    || pi.getAllTools().some(tool => tool.name === name && tool.exposure !== 'hidden')
 
-  pi.on('message_end', event => stats.message(event.message))
-  pi.on('session_tree', () => {
+  function formatStatus(state) {
+    const phase = state.phase === 'execute'
+      ? `EXEC${state.executorEffort ? ` (${state.executorEffort})` : ''}`
+      : 'PLAN'
+    const parts = [`orchestrator: ${phase}`]
+    const fails = Math.max(state.failures ?? 0, state.commandFailures ?? 0)
+    if (state.phase === 'execute' && fails > 0) parts.push(`fails ${fails}/${formatLimit(stallLimit)}`)
+    const pending = delegates.pendingCount()
+    if (pending > 0) parts.push(`delegates ${pending}`)
+    return parts.join(' · ')
+  }
+
+  function updateStatus(ctx, overrideState) {
+    if (!selected(ctx)) {
+      ctx.ui.setStatus('orchestrator', undefined)
+      return
+    }
+    ctx.ui.setStatus('orchestrator', formatStatus(overrideState ?? branchState(ctx)))
+  }
+
+  pi.on('message_end', (event, ctx) => {
+    stats.message(event.message)
+    delegates.onMessage(event.message)
+    if (selected(ctx)) updateStatus(ctx)
+  })
+  pi.on('session_tree', (_event, ctx) => {
     resetRunState()
     policyDenials.clear()
+    delegates.reset()
+    stats.reset()
+    updateStatus(ctx)
   })
-  pi.on('agent_settled', () => {
+  pi.on('model_select', (_event, ctx) => updateStatus(ctx))
+  pi.on('agent_settled', (_event, ctx) => {
     resetRunState()
     stats.finish()
+    updateStatus(ctx)
   })
 
   pi.registerTool({
@@ -225,11 +242,18 @@ export default function orchestrator(pi) {
     if (!selected(ctx)) {
       pi.setActiveTools(active.filter(name => name !== EXIT_PLAN_TOOL && name !== REVIEW_TOOL))
       if (sections) delete sections.orchestrator
+      updateStatus(ctx)
       return
     }
     pi.setActiveTools([...new Set([...active, EXIT_PLAN_TOOL, REVIEW_TOOL])])
-    const prompt = protocolPrompt({ reviewDelegate })
+    const prompt = protocolPrompt({
+      reviewDelegate,
+      hasDelegateTool: hasTool('acp_delegate'),
+      hasContextSearch: hasTool('ctx_search'),
+      hasCodemode: hasTool('codemode'),
+    })
     if (sections) sections.orchestrator = prompt
+    updateStatus(ctx)
     const forced = event.systemPromptOptions?.forceSystemPrompt
     if (typeof forced === 'string') {
       const block = `<orchestrator>\n${prompt}\n</orchestrator>`
@@ -255,24 +279,39 @@ export default function orchestrator(pi) {
       stats.blocked()
       return { block: true, reason: 'Handoff tools must be the only tool call in an assistant response.' }
     }
+    if (!event.parentToolCallId) {
+      const delegateBlock = delegates.blockReason(state.phase, event.toolName)
+      if (delegateBlock) {
+        policyDenials.add(event.toolCallId)
+        stats.blocked()
+        return { block: true, reason: delegateBlock }
+      }
+    }
   })
 
   pi.on('tool_result', (event, ctx) => {
     if (!selected(ctx) || event.parentToolCallId) return
     stats.result(isToolFailure(event, policyDenials))
+    delegates.onToolResult(event)
+    updateStatus(ctx)
   })
 
   pi.on('turn_end', (event, ctx) => {
     if (!selected(ctx) || event.outcome !== 'completed') return
     const handoff = isStandaloneHandoff(latestAssistant(ctx)?.content)
-    if (!isStallRound(branchState(ctx), event.toolResults, policyDenials, handoff, stallLimit)) return
-    const rounds = stallLimit === 1 ? '1 executor tool round' : `${stallLimit} consecutive executor tool rounds`
+    const reason = stallReason(branchState(ctx), event.toolResults, policyDenials, handoff, stallLimit)
+    if (!reason) return
+    stats.stall()
+    delegates.reset()
+    const summary = reason === 'command'
+      ? (stallLimit === 1 ? '1 failing command run without a passing command.' : `${stallLimit} failing command runs without a passing command.`)
+      : (stallLimit === 1 ? '1 executor tool round failed.' : `${stallLimit} consecutive executor tool rounds failed.`)
     return {
       entries: [...event.entries, {
         type: 'custom_message',
         customType: STALL_CUSTOM_TYPE,
         display: false,
-        content: `[plan review]\n${rounds} failed. Review the errors above, compare against the plan, and either call exit_plan_mode with a revised plan or ask the user for a decision.`,
+        content: `[plan review]\n${summary} Review the errors above, compare against the plan, and either call exit_plan_mode with a revised plan or ask the user for a decision.`,
       }],
       continue: true,
     }
@@ -297,6 +336,7 @@ export default function orchestrator(pi) {
 
   function registerPairs(definitions) {
     for (const { virtualProvider = 'orchestrator', sourceProvider = 'litellm', id, planner, executor, name } of definitions) {
+      pairPlanners.set(`${virtualProvider}:${id}`, { sourceProvider, planner, custom: Boolean(name) })
       const plannerLabel = name ? shortModelLabel(planner) : versionedFamily(modelSnapshot, sourceProvider, planner)
       const executorLabel = name ? shortModelLabel(executor) : versionedFamily(modelSnapshot, sourceProvider, executor)
       const pairLabel = plannerLabel + ' → ' + executorLabel
@@ -325,15 +365,17 @@ export default function orchestrator(pi) {
               thinkingLevel: efforts ? efforts.planner : request.thinkingLevel,
             }
           }
-          const notice = requestActive && request.reason === 'user' && noticeOnly(request.messages)
+          const base = branchState(ctx)
+          const canContinueNotice = requestActive || base.phase === 'execute'
+          const notice = canContinueNotice && request.reason === 'user' && noticeOnly(request.messages)
           const newRequest = request.reason === 'user' && !notice
           let state
           let handoffAccepted = false
           if (newRequest) {
             policyDenials.clear()
+            delegates.reset()
             state = { ...INITIAL_STATE }
           } else {
-            const base = branchState(ctx)
             if (request.reason === 'continuation' || notice) {
               const last = request.messages.findLastIndex(message => message.role === 'assistant')
               const assistant = request.messages[last]
@@ -351,15 +393,29 @@ export default function orchestrator(pi) {
             } else {
               state = base
             }
+            if (base.phase === 'execute' && state.phase === 'plan') delegates.reset()
             if (state === base && state === request.state) state = request.state
             else if (state === base && base !== request.state) state = { ...base }
           }
           requestActive = true
           const family = state.phase === 'execute' ? executor : planner
           const model = resolveModel(family)
-          if (handoffAccepted) stats.handoff()
+          let plannerModel
+          if (state.phase === 'plan') {
+            plannerModel = model
+          } else {
+            try { plannerModel = resolveModel(planner) } catch {}
+          }
+          if (handoffAccepted) {
+            if (base.phase === 'plan') stats.handoff('exit_plan', state.executorEffort)
+            else stats.handoff('review')
+          }
           const statsKey = (virtualProvider === 'orchestrator' ? id : `${virtualProvider}/${id}`) + '/' + request.thinkingLevel
-          stats.route(statsKey, state.phase, newRequest)
+          stats.route(statsKey, state.phase, newRequest, {
+            plannerCost: plannerModel?.cost,
+            modelCost: model?.cost,
+          })
+          updateStatus(ctx, state)
           const baseExecutorEffort = efforts ? efforts.executor : request.thinkingLevel
           const thinkingLevel = state.phase === 'execute'
             ? capThinkingLevel(state.executorEffort, baseExecutorEffort)
@@ -388,12 +444,61 @@ export default function orchestrator(pi) {
   const reservedIds = [...new Set([...gptPairs, ...anthropicPairs].map(pairId))]
   syncBuiltInModels(modelSnapshot, false)
   registerCustomPairs(pi, reservedIds, pair => registerPairs([pair]))
-  pi.on('session_start', (_event, ctx) => syncBuiltInModels(resolveModels(ctx.modelRegistry), true))
+  pi.on('session_start', (_event, ctx) => {
+    syncBuiltInModels(resolveModels(ctx.modelRegistry), true)
+    updateStatus(ctx)
+  })
+
+  const resolvePlannerCostForPair = (provider, modelId, ctx) => {
+    const info = pairPlanners.get(`${provider}:${modelId}`)
+    if (!info) return {}
+    const model = info.custom
+      ? directModels(ctx).get(info.planner)
+      : modelSnapshot.get(snapshotKey(info.sourceProvider, info.planner))?.model
+    return model?.cost ? { plannerCost: model.cost } : {}
+  }
 
   pi.registerCommand('orchestrator-stats', {
     description: 'Show last request and session totals by pair and preset. Optional argument: json',
     async handler(args, ctx) {
+      if (!stats.hasData()) {
+        stats.hydrateFromBranch(ctx.sessionManager.getBranch(), (provider, modelId) => resolvePlannerCostForPair(provider, modelId, ctx))
+      }
       ctx.ui.notify(stats.report(args.trim() === 'json'), 'info')
+    },
+  })
+
+  pi.registerCommand('orchestrator-replan', {
+    description: 'Return from execute mode to plan mode with a [plan review] turn. Optional argument: reason',
+    async handler(args, ctx) {
+      if (!selected(ctx)) {
+        ctx.ui.notify('Select an orchestrator model first.', 'error')
+        return
+      }
+      const state = branchState(ctx)
+      const reason = args.trim()
+      if (state.phase === 'plan' && !reason) {
+        ctx.ui.notify('Already in plan mode.', 'info')
+        return
+      }
+      const next = { phase: 'plan', failures: 0, handoffs: state.handoffs }
+      pi.appendEntry('pi.virtual-model-state', {
+        provider: ctx.model.provider,
+        modelId: ctx.model.id,
+        state: next,
+      })
+      policyDenials.clear()
+      delegates.reset()
+      updateStatus(ctx, next)
+      const detail = reason
+        ? `User requested replan: ${reason}`
+        : 'User requested a return to plan mode.'
+      pi.sendMessage({
+        customType: STALL_CUSTOM_TYPE,
+        display: false,
+        content: `[plan review]\n${detail}\nCompare observed progress against the plan, then call exit_plan_mode with remaining or revised steps, or answer the user directly if complete and verified.`,
+      }, { triggerTurn: true, deliverAs: 'steer' })
+      ctx.ui.notify('Returning to plan mode.', 'info')
     },
   })
 
@@ -411,7 +516,7 @@ export default function orchestrator(pi) {
           ctx.ui.notify('Choose a positive whole number or unlimited; the current limit is unchanged.', 'error')
           return
         }
-        set(limit)
+        set(limit, ctx)
         ctx.ui.notify(`${label}: ${formatLimit(limit)}`, 'info')
       },
     })
@@ -422,7 +527,10 @@ export default function orchestrator(pi) {
     'Set the maximum planner-to-executor handoffs per user request',
     'Maximum planner-to-executor handoffs',
     () => maxAttempts,
-    limit => { maxAttempts = limit },
+    limit => {
+      maxAttempts = limit
+      persistSetting({ maxAttempts: limit })
+    },
   )
 
   registerLimitCommand(
@@ -430,15 +538,20 @@ export default function orchestrator(pi) {
     'Set consecutive executor tool failures before returning to plan mode',
     'Consecutive executor failures before plan review',
     () => stallLimit,
-    limit => { stallLimit = limit },
+    (limit, ctx) => {
+      stallLimit = limit
+      persistSetting({ stallLimit: limit })
+      updateStatus(ctx)
+    },
   )
 
   pi.registerCommand('orchestrator-review', {
     description: 'Toggle planned read-only review delegate passes on large/multi-file changes',
     async handler(args, ctx) {
       const input = args.trim()
+      const suffix = hasTool('acp_delegate') ? '' : ' (no delegate tool active in this session)'
       if (!input) {
-        ctx.ui.notify(`Planned review delegate pass: ${reviewDelegate ? 'on' : 'off'}. Use /orchestrator-review <on|off>.`, 'info')
+        ctx.ui.notify(`Planned review delegate pass: ${reviewDelegate ? 'on' : 'off'}${suffix}. Use /orchestrator-review <on|off>.`, 'info')
         return
       }
       const next = parseBooleanToggle(input)
@@ -447,7 +560,8 @@ export default function orchestrator(pi) {
         return
       }
       reviewDelegate = next
-      ctx.ui.notify(`Planned review delegate pass: ${reviewDelegate ? 'on' : 'off'}`, 'info')
+      persistSetting({ reviewDelegate: next })
+      ctx.ui.notify(`Planned review delegate pass: ${reviewDelegate ? 'on' : 'off'}${suffix}`, 'info')
     },
   })
 

@@ -37,6 +37,9 @@ function session(t, script = [], options = {}) {
       LITELLM_CLAUDE: options.litellmClaude ? '1' : '',
       OPENAI_CODEX: options.openaiCodex ? '1' : '',
       ANTHROPIC: options.anthropic ? '1' : '',
+      DELEGATE_TOOLS: options.delegateTools ? '1' : '',
+      CONTEXT_SEARCH: options.contextSearch ? '1' : '',
+      MODEL_COSTS: options.modelCosts ? '1' : '',
       SCRIPT: JSON.stringify(script),
       PATH: process.env.PATH,
       HOME: home,
@@ -93,8 +96,9 @@ function session(t, script = [], options = {}) {
   const messages = []
   const notifications = []
   return async (type, params = {}) => {
+    const { expectTurn = false, ...wireParams } = params
     const deadline = Date.now() + (options.responseTimeout ?? 15000)
-    child.stdin.write(JSON.stringify({ type, ...params }) + '\n')
+    child.stdin.write(JSON.stringify({ type, ...wireParams }) + '\n')
     while (true) {
       const line = await nextLine(type, deadline)
       assert(!line.done, 'Pi exited before replying to ' + type)
@@ -102,6 +106,9 @@ function session(t, script = [], options = {}) {
       if (event.type === 'extension_ui_request' && event.method === 'notify') {
         notifications.push(event.message)
         options.notify?.(event.message)
+      }
+      if (event.type === 'extension_ui_request' && event.method === 'setStatus') {
+        options.onStatus?.({ key: event.statusKey, text: event.statusText })
       }
       if (event.type === 'extension_ui_request' && ['select', 'input', 'confirm'].includes(event.method)) {
         const value = options.dialog(event)
@@ -116,11 +123,11 @@ function session(t, script = [], options = {}) {
       if (event.type === 'message_end') messages.push(event.message)
       if (type === 'prompt') {
         if (event.type === 'agent_settled') return messages.splice(0)
-        if (params.message === '/orchestrator-stats json' && event.command === 'prompt') {
+        if (wireParams.message === '/orchestrator-stats json' && event.command === 'prompt') {
           assert.equal(event.data?.disposition, 'handled')
           return JSON.parse(notifications.at(-1))
         }
-        if (event.command === 'prompt' && event.success && event.data?.disposition === 'handled' && params.message !== '/test-continue') return { handled: true }
+        if (event.command === 'prompt' && event.success && event.data?.disposition === 'handled' && !expectTurn && wireParams.message !== '/test-continue') return { handled: true }
         if (event.success === true) continue
       }
       if (event.command !== type) continue
@@ -553,7 +560,7 @@ test('custom pairs create, persist, repair, and reject invalid/duplicate names',
   assert.deepEqual(msgs.filter(m => m.role === 'assistant').map(m => m.provider + '/' + m.model), [customPlanner, customExecutor])
 
   const notices = []
-  const repairAnswers = [customExecutor, customExecutor, true]
+  const repairAnswers = ['Edit models', customExecutor, customExecutor, true]
   const repair = session(t, [], {
     home,
     notify: msg => notices.push(msg),
@@ -860,20 +867,20 @@ test('planner exit_plan_mode effort controls executor thinking level capped at s
 })
 
 test('review delegate pass is default on, toggleable via env var and /orchestrator-review, and stays static across phases', async t => {
-  const envOffRpc = session(t, [exitPlan, null], { reviewDelegate: 'off' })
+  const envOffRpc = session(t, [exitPlan, null], { reviewDelegate: 'off', delegateTools: true })
   await envOffRpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   const envOffPayloads = assistantPayloads(await envOffRpc('prompt', { message: 'Refactor' }))
   assert.equal(envOffPayloads[0].system, envOffPayloads[1].system)
   assert.match(envOffPayloads[0].system, /Do not prescribe read-only review delegates in the plan/i)
   assert.doesNotMatch(envOffPayloads[0].system, /For large or multi-file changes, include a single read-only reviewer delegate pass/i)
 
-  const invalidEnvRpc = session(t, [exitPlan, null], { reviewDelegate: 'maybe' })
+  const invalidEnvRpc = session(t, [exitPlan, null], { reviewDelegate: 'maybe', delegateTools: true })
   await invalidEnvRpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   const invalidPayloads = assistantPayloads(await invalidEnvRpc('prompt', { message: 'Default on' }))
   assert.match(invalidPayloads[0].system, /For large or multi-file changes, include a single read-only reviewer delegate pass/i)
 
   const notices = []
-  const cmdRpc = session(t, [exitPlan, null, exitPlan, null, exitPlan, null], { notify: msg => notices.push(msg) })
+  const cmdRpc = session(t, [exitPlan, null, exitPlan, null, exitPlan, null], { notify: msg => notices.push(msg), delegateTools: true })
   await cmdRpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   await cmdRpc('prompt', { message: '/orchestrator-review' })
   assert.match(notices.at(-1), /\bon\b/i)
@@ -906,4 +913,201 @@ test('ctx_execute exit=1 soft-fail with isError=false counts toward stall limit'
   const replies = (await rpc('prompt', { message: 'Run failing tests' })).filter(m => m.role === 'assistant')
   assert.deepEqual(replies.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna', 'astra'])
   assert.match(JSON.parse(replies.at(-1).content[0].text).user.at(-1), /2 consecutive executor tool rounds failed/)
+})
+
+test('settings persist in orchestrator.json across sessions and env vars take precedence', async t => {
+  const home = temporaryHome('orchestrator-config-persist-')
+  const notices = []
+  const first = session(t, [], { home, notify: msg => notices.push(msg) })
+  await first('prompt', { message: '/orchestrator-limit 3' })
+  await first('prompt', { message: '/orchestrator-stall-limit 2' })
+  await first('prompt', { message: '/orchestrator-review off' })
+
+  const saved = JSON.parse(readFileSync(join(home, 'agent', 'orchestrator.json'), 'utf8'))
+  assert.deepEqual(saved, { schemaVersion: 1, maxAttempts: 3, stallLimit: 2, reviewDelegate: false })
+
+  const secondNotices = []
+  const second = session(t, [], { home, notify: msg => secondNotices.push(msg), delegateTools: true })
+  await second('prompt', { message: '/orchestrator-limit' })
+  assert.match(secondNotices.at(-1), /\b3\b/)
+  await second('prompt', { message: '/orchestrator-stall-limit' })
+  assert.match(secondNotices.at(-1), /\b2\b/)
+  await second('prompt', { message: '/orchestrator-review' })
+  assert.match(secondNotices.at(-1), /\boff\b/i)
+
+  const envOverrideNotices = []
+  const envRpc = session(t, [], { home, stallLimit: 6, reviewDelegate: 'on', notify: msg => envOverrideNotices.push(msg), delegateTools: true })
+  await envRpc('prompt', { message: '/orchestrator-stall-limit' })
+  assert.match(envOverrideNotices.at(-1), /\b6\b/)
+  await envRpc('prompt', { message: '/orchestrator-review' })
+  assert.match(envOverrideNotices.at(-1), /\bon\b/i)
+})
+
+test('edit-fail command thrash loop stalls even with intervening edit successes', async t => {
+  const failCmd = { name: 'bash', args: { command: 'exit 1' } }
+  const writeOk = { name: 'write', args: { path: 'a.txt', content: 'v1' } }
+  const rpc = session(t, [exitPlan, failCmd, writeOk, failCmd, null], { stallLimit: 2 })
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const replies = (await rpc('prompt', { message: 'Fix build' })).filter(m => m.role === 'assistant')
+  assert.deepEqual(replies.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna', 'luna', 'astra'])
+  assert.match(JSON.parse(replies.at(-1).content[0].text).user.at(-1), /2 failing command runs without a passing command/)
+  const { last } = await rpc('prompt', { message: '/orchestrator-stats json' })
+  assert.equal(last.stallEscalations, 1)
+})
+
+test('tool-aware static prompt omits delegate and ctx_search clauses when those tools are absent', async t => {
+  const vanillaRpc = session(t, [exitPlan, null])
+  await vanillaRpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const vanillaPayloads = assistantPayloads(await vanillaRpc('prompt', { message: 'Edit code' }))
+  assert.equal(vanillaPayloads[0].system, vanillaPayloads[1].system)
+  assert.doesNotMatch(vanillaPayloads[0].system, /reviewer delegate pass/i)
+  assert.doesNotMatch(vanillaPayloads[0].system, /ctx_search/i)
+
+  const fullRpc = session(t, [exitPlan, null], { delegateTools: true, contextSearch: true })
+  await fullRpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const fullPayloads = assistantPayloads(await fullRpc('prompt', { message: 'Edit code' }))
+  assert.equal(fullPayloads[0].system, fullPayloads[1].system)
+  assert.match(fullPayloads[0].system, /reviewer delegate pass/i)
+  assert.match(fullPayloads[0].system, /ctx_search/i)
+})
+
+test('pending-delegate block-once guard protects pre-gate reviewer and request_plan_review without stalling', async t => {
+  const spawnReviewer = { name: 'acp_delegate', args: { agent: 'reviewer', task: 'Review diff', runId: 'del_rev_rpc' } }
+  const waitReviewer = { name: 'acp_delegate_wait', args: { runId: 'del_rev_rpc', timeout: 180000, status: 'completed' } }
+  const spawnResearcher = { name: 'acp_delegate', args: { agent: 'researcher', task: 'Inspect', runId: 'del_res_rpc' } }
+  const buildCmd = { name: 'bash', args: { command: 'printf built' } }
+
+  const rpc = session(t, [
+    exitPlan,
+    spawnReviewer,
+    buildCmd,       // blocked once by pending reviewer (policy denial, does NOT stall even at stallLimit=1)
+    waitReviewer,   // clears pending reviewer
+    buildCmd,       // succeeds now
+    spawnResearcher,
+    reviewPlan,     // blocked once by pending researcher
+    reviewPlan,     // second attempt passes through so hung delegate never deadlocks
+    null,
+  ], { delegateTools: true, stallLimit: 1 })
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const messages = await rpc('prompt', { message: 'Ship change' })
+  const results = messages.filter(m => m.role === 'toolResult')
+  // Check first buildCmd was blocked, second succeeded
+  const bashResults = results.filter(r => r.toolName === 'bash')
+  assert.equal(bashResults.length, 2)
+  assert.equal(bashResults[0].isError, true)
+  assert.match(bashResults[0].content[0].text, /Pre-gate reviewer delegate/i)
+  assert.equal(bashResults[1].isError, false)
+
+  // Check first request_plan_review was blocked, second succeeded and returned to planner
+  const reviewResults = results.filter(r => r.toolName === 'request_plan_review')
+  assert.equal(reviewResults.length, 2)
+  assert.equal(reviewResults[0].isError, true)
+  assert.match(reviewResults[0].content[0].text, /Pending background delegate/i)
+  assert.equal(reviewResults[1].isError, false)
+  assert.equal(messages.filter(m => m.role === 'assistant').at(-1).model, 'chatgpt/gpt-6.10-astra')
+
+  const { last } = await rpc('prompt', { message: '/orchestrator-stats json' })
+  assert.equal(last.blocked, 2)
+  assert.equal(last.exitPlanHandoffs, 1)
+  assert.equal(last.reviewEscalations, 1)
+  assert.equal(last.stallEscalations, 0)
+})
+
+test('stats report cost, estimated savings, effort counts, and live status bar updates cleanly', async t => {
+  const statuses = []
+  const exitLow = { name: 'exit_plan_mode', args: { plan: 'Run check.', effort: 'low' } }
+  const rpc = session(t, [exitLow, check, null, null], {
+    modelCosts: true,
+    onStatus: s => statuses.push(s),
+  })
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  await rpc('set_thinking_level', { level: 'high' })
+  await rpc('prompt', { message: 'Verify repo' })
+
+  const { last } = await rpc('prompt', { message: '/orchestrator-stats json' })
+  assert.ok(last.cost > 0)
+  assert.ok(last.plannerEquivalentCost > last.cost)
+  assert.ok(last.estimatedSavingsPct > 0.5)
+  assert.deepEqual(last.effortCounts, { low: 1 })
+  assert.equal(last.exitPlanHandoffs, 1)
+  assert.equal(last.reviewEscalations, 0)
+
+  assert.equal(statuses.some(s => s.key === 'orchestrator' && s.text?.includes('PLAN')), true)
+  assert.equal(statuses.some(s => s.key === 'orchestrator' && s.text?.includes('EXEC (low)')), true)
+
+  await rpc('set_model', { provider: 'litellm', modelId: 'chatgpt/gpt-6.2-sol' })
+  assert.equal(statuses.at(-1).key, 'orchestrator')
+  assert.equal(statuses.at(-1).text, undefined)
+})
+
+test('orchestrator-replan switches from execute to plan preserving handoffs and reload preserves delegate notice in execute', async t => {
+  const notices = []
+  const rpc = session(t, [null, null], { notify: msg => notices.push(msg) })
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+
+  // Already in plan mode with no reason -> info only
+  await rpc('prompt', { message: '/orchestrator-replan' })
+  assert.match(notices.at(-1), /Already in plan mode/i)
+
+  // Seed execute state (simulating mid-execute /reload where requestActive=false)
+  await rpc('prompt', { message: '/test-seed-execute' })
+  // Incoming ACP delegate notice should stay in execute (Luna), NOT reset to plan (Astra)
+  const delegateMsg = '[acp_delegate completed] **reviewer** (runId `del_reload_1`, exit 0)\nThis is an automated system notification, NOT a user message.'
+  const afterNotice = await rpc('prompt', { message: delegateMsg })
+  assert.equal(afterNotice.filter(m => m.role === 'assistant')[0].model, 'chatgpt/gpt-6-luna')
+
+  // Now /orchestrator-replan forces return to Plan mode (Astra) with [plan review]
+  const replanMsgs = await rpc('prompt', { message: '/orchestrator-replan Change approach', expectTurn: true })
+  const replanAssistant = replanMsgs.filter(m => m.role === 'assistant')[0]
+  assert.equal(replanAssistant.model, 'chatgpt/gpt-6.10-astra')
+  assert.match(JSON.parse(replanAssistant.content[0].text).user.at(-1), /User requested replan: Change approach/)
+
+  // On a direct model, /orchestrator-replan reports error
+  await rpc('set_model', { provider: 'litellm', modelId: 'chatgpt/gpt-6.2-sol' })
+  await rpc('prompt', { message: '/orchestrator-replan' })
+  assert.match(notices.at(-1), /Select an orchestrator model first/i)
+})
+
+test('custom pairs support rename and delete including when currently selected', async t => {
+  const home = temporaryHome('pair-rename-delete-')
+  const notices = []
+  const answers = [
+    customPlanner, customExecutor, 'Alpha Team',
+    // Rename Alpha Team -> Beta Team
+    'Rename', 'Beta Team', true,
+    // Delete Beta Team
+    'Delete', true,
+  ]
+  const rpc = session(t, [exitPlan, null], {
+    home,
+    extra: true,
+    notify: msg => notices.push(msg),
+    dialog(event) {
+      if (event.options?.[0]?.includes('Alpha Team') || event.options?.[0]?.includes('Beta Team')) {
+        return event.options[0]
+      }
+      return answers.shift()
+    },
+  })
+
+  await rpc('prompt', { message: '/orchestrator-create' })
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'alpha-team' })
+
+  // Rename active custom pair
+  await rpc('prompt', { message: '/orchestrator-pairs' })
+  const afterRenameModels = (await rpc('get_available_models')).models
+  assert.equal(afterRenameModels.some(m => m.provider === 'orchestrator' && m.id === 'alpha-team'), false)
+  assert.equal(afterRenameModels.some(m => m.provider === 'orchestrator' && m.id === 'beta-team'), true)
+  assert.deepEqual(readdirSync(join(home, 'agent', 'orchestrator-pairs')), ['beta-team.json'])
+
+  // Active model should have migrated to orchestrator/beta-team and still work!
+  const msgs = await rpc('prompt', { message: 'Run after rename' })
+  assert.deepEqual(msgs.filter(m => m.role === 'assistant').map(m => m.provider + '/' + m.model), [customPlanner, customExecutor])
+
+  // Delete active custom pair
+  await rpc('prompt', { message: '/orchestrator-pairs' })
+  const afterDeleteModels = (await rpc('get_available_models')).models
+  assert.equal(afterDeleteModels.some(m => m.provider === 'orchestrator' && m.id === 'beta-team'), false)
+  assert.deepEqual(readdirSync(join(home, 'agent', 'orchestrator-pairs')), [])
+  assert.equal(notices.some(n => /Deleted orchestrator\/beta-team/i.test(n)), true)
 })

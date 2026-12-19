@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  COMMAND_TOOLS,
   DEFAULT_STALL_LIMIT,
   EDIT_TOOLS,
   EXECUTOR_EFFORTS,
@@ -22,6 +23,7 @@ import {
   nextState,
   noticeOnly,
   protocolPrompt,
+  stallReason,
 } from '../router.js'
 import { createStats } from '../stats.js'
 
@@ -436,6 +438,82 @@ test('protocolPrompt requires waiting on pre-gate reviewers, unbiased review bri
   assert.doesNotMatch(disabledPrompt, /wait for a pre-gate review pass to finish/i)
   assert.doesNotMatch(disabledPrompt, /brief the reviewer with the plan's requirements/i)
   assert.match(disabledPrompt, /fix obvious syntax, regex, or CLI flag typos in your own one-off probe commands locally before escalating/i)
+})
+
+test('nextState and stallReason detect edit-fail command thrash loops while keeping normal TDD green resets', () => {
+  assert.deepEqual([...COMMAND_TOOLS].sort(), ['bash', 'ctx_batch', 'ctx_execute'])
+  const denials = new Set()
+  const executing = { phase: 'execute', failures: 0, handoffs: 1 }
+  const bashFail = id => ({ toolCallId: id, toolName: 'bash', isError: true })
+  const bashOk = id => ({ toolCallId: id, toolName: 'bash', isError: false })
+  const editOk = id => ({ toolCallId: id, toolName: 'edit', isError: false })
+  const readOk = id => ({ toolCallId: id, toolName: 'read', isError: false })
+  const ctxSoftFail = id => ({ toolCallId: id, toolName: 'ctx_execute', isError: false, content: 'exit 1 · 10 B\nfail' })
+  const codemodeBashFail = id => ({
+    toolCallId: id,
+    toolName: 'codemode',
+    isError: false,
+    details: { calls: [{ id: id + '/1', name: 'bash', status: 'error' }] },
+  })
+
+  // Edit/read successes between failing commands preserve commandFailures and stall at limit=3
+  let state = nextState(executing, [bashFail('b1')], denials, true, { stallLimit: 3 })
+  assert.deepEqual(state, { phase: 'execute', failures: 1, commandFailures: 1, handoffs: 1 })
+  state = nextState(state, [editOk('e1')], denials, true, { stallLimit: 3 })
+  assert.deepEqual(state, { phase: 'execute', failures: 0, commandFailures: 1, handoffs: 1 })
+  state = nextState(state, [readOk('r1')], denials, true, { stallLimit: 3 })
+  assert.deepEqual(state, { phase: 'execute', failures: 0, commandFailures: 1, handoffs: 1 })
+  state = nextState(state, [ctxSoftFail('c2')], denials, true, { stallLimit: 3 })
+  assert.deepEqual(state, { phase: 'execute', failures: 1, commandFailures: 2, handoffs: 1 })
+  state = nextState(state, [editOk('e2')], denials, true, { stallLimit: 3 })
+  assert.deepEqual(state, { phase: 'execute', failures: 0, commandFailures: 2, handoffs: 1 })
+
+  const thirdFail = [codemodeBashFail('cm3')]
+  assert.equal(isStallRound(state, thirdFail, denials, true, 3), true)
+  assert.equal(stallReason(state, thirdFail, denials, true, 3), 'command')
+  const stalled = nextState(state, thirdFail, denials, true, { stallLimit: 3 })
+  assert.deepEqual(stalled, { phase: 'plan', failures: 0, handoffs: 1 })
+  assert.equal('commandFailures' in stalled, false)
+
+  // Normal TDD green run clears commandFailures completely
+  const afterRed = nextState(executing, [bashFail('t1')], denials, true, { stallLimit: 3 })
+  const afterEdit = nextState(afterRed, [editOk('te1')], denials, true, { stallLimit: 3 })
+  const afterGreen = nextState(afterEdit, [bashOk('t2')], denials, true, { stallLimit: 3 })
+  assert.deepEqual(afterGreen, { phase: 'execute', failures: 0, handoffs: 1 })
+  assert.equal('commandFailures' in afterGreen, false)
+
+  // request_plan_review clears commandFailures
+  const reviewed = nextState(afterEdit, [{ toolCallId: 'rev1', toolName: REVIEW_TOOL, isError: false }], denials)
+  assert.deepEqual(reviewed, { phase: 'plan', failures: 0, handoffs: 1 })
+  assert.equal('commandFailures' in reviewed, false)
+
+  // Pure consecutive non-command failures report 'consecutive'
+  const nearConsec = { phase: 'execute', failures: 1, handoffs: 1 }
+  assert.equal(stallReason(nearConsec, [{ toolCallId: 'f2', toolName: 'read', isError: true }], denials, true, 2), 'consecutive')
+})
+
+test('protocolPrompt adapts statically to available delegate, codemode, and ctx_search tools', () => {
+  const minimal = protocolPrompt({
+    reviewDelegate: true,
+    hasDelegateTool: false,
+    hasCodemode: false,
+    hasContextSearch: false,
+  })
+  assert.doesNotMatch(minimal, /reviewer delegate pass/i)
+  assert.doesNotMatch(minimal, /Do not prescribe read-only review delegates/i)
+  assert.doesNotMatch(minimal, /codemode store\/load/i)
+  assert.doesNotMatch(minimal, /ctx_search/i)
+
+  const noDelegateOff = protocolPrompt({ reviewDelegate: false, hasDelegateTool: false })
+  assert.doesNotMatch(noDelegateOff, /review delegates/i)
+
+  const withAll = protocolPrompt({
+    reviewDelegate: true,
+    hasDelegateTool: true,
+    hasCodemode: true,
+    hasContextSearch: true,
+  })
+  assert.equal(withAll, PROTOCOL_PROMPT)
 })
 
 test('stats human report omits redundant per-pair section for single-pair requests and includes it for multi-pair requests', () => {
