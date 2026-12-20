@@ -182,6 +182,7 @@ export default function fakeModels(pi) {
       const inputCost = (rates.input * usageInput) / 1e6
       const outputCost = (rates.output * usageOutput) / 1e6
       const cacheReadCost = (rates.cacheRead * usageCacheRead) / 1e6
+      const stopReason = stepData?.error ? 'error' : (actions.length ? 'toolUse' : 'stop')
       const message = {
         role: 'assistant',
         api: model.api,
@@ -197,11 +198,13 @@ export default function fakeModels(pi) {
             total: inputCost + outputCost + cacheReadCost,
           },
         },
-        stopReason: actions.length ? 'toolUse' : 'stop',
+        stopReason,
+        ...(stepData?.error ? { errorMessage: stepData.error } : {}),
         timestamp: Date.now(),
       }
       stream.push({ type: 'start', partial: message })
-      stream.push({ type: 'done', reason: message.stopReason, message })
+      if (stepData?.error) stream.push({ type: 'error', reason: 'error', error: message })
+      else stream.push({ type: 'done', reason: message.stopReason, message })
       stream.end()
       return stream
     },

@@ -867,7 +867,6 @@ test('planner exit_plan_mode effort controls executor thinking level capped at s
     exitPlan, null,
     exitPlanWith('high'), null,
     exitPlanWith('low'), null,
-    exitPlanWith('off'), null,
   ], { plannerSignoff: 'off' })
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   await rpc('set_thinking_level', { level: 'high' })
@@ -886,16 +885,11 @@ test('planner exit_plan_mode effort controls executor thinking level capped at s
   const p4 = assistantPayloads(await rpc('prompt', { message: 'Lower than cap stays low' }))
   assert.deepEqual(p4.map(p => p.effort), ['medium', 'low'])
 
-  const p5 = assistantPayloads(await rpc('prompt', { message: 'Straightforward task disables thinking' }))
-  assert.deepEqual(p5.map(p => p.effort), ['medium', undefined])
-
-  const astraHighRpc = session(t, [exitPlanWith('low'), null, exitPlanWith('off'), null], { plannerSignoff: 'off' })
+  const astraHighRpc = session(t, [exitPlanWith('low'), null], { plannerSignoff: 'off' })
   await astraHighRpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
   await astraHighRpc('set_thinking_level', { level: 'high' })
   const sameHigh = assistantPayloads(await astraHighRpc('prompt', { message: 'Same model high -> low' }))
   assert.deepEqual(sameHigh.map(p => p.effort), ['max', 'low'])
-  const sameOff = assistantPayloads(await astraHighRpc('prompt', { message: 'Same model high -> off' }))
-  assert.deepEqual(sameOff.map(p => p.effort), ['max', undefined])
 
   const astraMedRpc = session(t, [exitPlanWith('high'), null], { plannerSignoff: 'off' })
   await astraMedRpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
@@ -1356,16 +1350,13 @@ test('executor text reply after unresolved tool failure bounces back to plan mod
   assert.match(JSON.parse(unverifiedReplies.at(-1).content[0].text).user.at(-1), /unresolved tool failure/i)
 })
 
-test('planner sign-off returns non-off completions to planner, skips effort=off, and toggles via /orchestrator-signoff', async t => {
-  const exitOff = { name: 'exit_plan_mode', args: { plan: 'Delete backup.', effort: 'off' } }
+test('planner sign-off returns clean completions to planner and toggles via /orchestrator-signoff', async t => {
   const exitLow = { name: 'exit_plan_mode', args: { plan: 'Edit file and verify.', effort: 'low' } }
   const notices = []
   const rpc = session(t, [
     // 1. Default sign-off ON: low handoff returns to Astra for final reply without counting as a stall
     exitLow, check, { answer: 'Implemented and verified.' }, { answer: 'Planner verified final reply.' },
-    // 2. effort='off' skips sign-off even when sign-off is ON
-    exitOff, check, { answer: 'Deleted backup.' },
-    // 3. After /orchestrator-signoff off: low handoff finishes directly on Luna
+    // 2. After /orchestrator-signoff off: low handoff finishes directly on Luna
     exitLow, check, { answer: 'Direct executor reply.' },
   ], { notify: msg => notices.push(msg) })
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
@@ -1378,13 +1369,10 @@ test('planner sign-off returns non-off completions to planner, skips effort=off,
   const { last } = await rpc('prompt', { message: '/orchestrator-stats json' })
   assert.equal(last.stallEscalations, 0)
 
-  const r2 = (await rpc('prompt', { message: 'Delete backup' })).filter(m => m.role === 'assistant')
-  assert.deepEqual(r2.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna'])
-
   await rpc('prompt', { message: '/orchestrator-signoff off' })
   assert.match(notices.at(-1), /\boff\b/i)
-  const r3 = (await rpc('prompt', { message: 'Implement with sign-off off' })).filter(m => m.role === 'assistant')
-  assert.deepEqual(r3.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna'])
+  const r2 = (await rpc('prompt', { message: 'Implement with sign-off off' })).filter(m => m.role === 'assistant')
+  assert.deepEqual(r2.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna'])
 })
 
 test('execute mode blocks tool_search and researcher delegates while allowing them in plan mode and allowing reviewer/worker in execute', async t => {
@@ -1420,17 +1408,14 @@ test('execute mode blocks tool_search and researcher delegates while allowing th
   assert.equal(msgs.at(-1).model, 'chatgpt/gpt-6-luna')
 })
 
-test('timed planner check-in interrupts long execute runs, skips effort=off, and toggles via /orchestrator-checkin', async t => {
+test('timed planner check-in interrupts long execute runs and toggles via /orchestrator-checkin', async t => {
   const slowCheck = { name: 'bash', args: { command: 'sleep 0.25 && printf ticked' } }
-  const exitOff = { name: 'exit_plan_mode', args: { plan: 'Quick op.', effort: 'off' } }
   const notices = []
   // 0.003 min = 180ms so sleep 0.25 triggers one check-in while a quick check does not
   const rpc = session(t, [
     // 1. Timed check-in fires after slowCheck, returns to Astra (not counted as stall), Astra hands back, Luna completes, Astra signs off
     exitPlan, slowCheck, exitPlan, check, { answer: 'Done.' }, { answer: 'Final reply.' },
-    // 2. effort='off' skips timed check-in even after 250ms
-    exitOff, slowCheck, { answer: 'Quick op done.' },
-    // 3. /orchestrator-checkin off disables check-in
+    // 2. /orchestrator-checkin off disables check-in
     exitPlan, slowCheck, { answer: 'Done without check-in.' }, { answer: 'Signed off.' },
   ], { checkinMinutes: 0.003, notify: msg => notices.push(msg) })
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
@@ -1442,13 +1427,10 @@ test('timed planner check-in interrupts long execute runs, skips effort=off, and
   const { last } = await rpc('prompt', { message: '/orchestrator-stats json' })
   assert.equal(last.stallEscalations, 0)
 
-  const r2 = (await rpc('prompt', { message: 'Quick op' })).filter(m => m.role === 'assistant')
-  assert.deepEqual(r2.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna'])
-
   await rpc('prompt', { message: '/orchestrator-checkin off' })
   assert.match(notices.at(-1), /\boff\b/i)
-  const r3 = (await rpc('prompt', { message: 'No check-in' })).filter(m => m.role === 'assistant')
-  assert.deepEqual(r3.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna', 'astra'])
+  const r2 = (await rpc('prompt', { message: 'No check-in' })).filter(m => m.role === 'assistant')
+  assert.deepEqual(r2.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna', 'astra'])
 })
 
 test('plan mode blocks exit_plan_mode once while plan-launched delegates are pending and async notices expand inline', async t => {
@@ -1491,4 +1473,27 @@ test('plan mode blocks exit_plan_mode once while plan-launched delegates are pen
   assert.equal(noticePayloads.length, 1)
   assert.ok(noticePayloads[0].user.at(-1).includes(fullBody))
   assert.match(noticePayloads[0].user.at(-1), /complete output included inline below/)
+})
+
+test('executor provider error (e.g. invalid_prompt) bounces back to plan mode without looping on planner errors', async t => {
+  const rpc = session(t, [
+    // 1. Executor hits non-retryable provider error -> bounced to Astra via agent_before_settle, Astra recovers
+    exitPlan,
+    { answer: 'leaked cot', error: 'invalid_prompt: flagged reasoning leak' },
+    null,
+    // 2. Planner itself hitting provider error does NOT loop
+    { answer: '', error: 'invalid_prompt: planner error' },
+  ])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+
+  const r1 = (await rpc('prompt', { message: 'Run release' })).filter(m => m.role === 'assistant')
+  assert.deepEqual(r1.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'astra'])
+  assert.equal(r1[1].stopReason, 'error')
+  assert.match(JSON.parse(r1[2].content[0].text).user.at(-1), /provider error.*invalid_prompt/i)
+  const { last } = await rpc('prompt', { message: '/orchestrator-stats json' })
+  assert.equal(last.stallEscalations, 1)
+
+  const r2 = (await rpc('prompt', { message: 'Planner error check' })).filter(m => m.role === 'assistant')
+  assert.deepEqual(r2.map(m => m.model.split('-').at(-1)), ['astra'])
+  assert.equal(r2[0].stopReason, 'error')
 })

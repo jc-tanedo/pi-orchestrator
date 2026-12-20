@@ -31,6 +31,7 @@ import {
   exitPlanEffort,
   exitPlanResultText,
   isCheckinDue,
+  isExecutorTurnError,
   isPlannerSignoff,
   isStandaloneHandoff,
   isToolFailure,
@@ -223,7 +224,7 @@ export default function orchestrator(pi) {
       effort: Type.Optional(Type.Union(
         EXECUTOR_EFFORTS.map(level => Type.Literal(level)),
         {
-          description: 'Optional executor reasoning effort (capped at the selected thinking level)—lean lower since reviewers and plan-review escalation catch issues: off for straightforward mechanical edits/commands/git/routine checks, low by default for most concrete plans and well-specified edits, medium for multi-file implementation/TDD, high only for post-review/post-stall retries or unusually tricky debugging.',
+          description: 'Optional executor reasoning effort (capped at the selected thinking level)—lean lower since reviewers and plan-review escalation catch issues: low by default for straightforward mechanical edits/commands/git/routine checks and most concrete plans, medium for multi-file implementation/TDD, high only for post-review/post-stall retries or unusually tricky debugging.',
         },
       )),
     }),
@@ -439,6 +440,34 @@ export default function orchestrator(pi) {
         }],
         continue: true,
       }
+    }
+  })
+
+  pi.on('agent_before_settle', (event, ctx) => {
+    if (!selected(ctx)) return
+    const state = branchState(ctx)
+    const assistant = latestAssistant(ctx)
+    if (!isExecutorTurnError(state, event.outcome, assistant, stallLimit)) return
+    executeStartedAt = null
+    stats.stall()
+    delegates.reset()
+    const next = { phase: 'plan', failures: 0, handoffs: state.handoffs }
+    pi.appendEntry('pi.virtual-model-state', {
+      provider: ctx.model.provider,
+      modelId: ctx.model.id,
+      state: next,
+    })
+    updateStatus(ctx, next)
+    const rawDetail = typeof assistant?.errorMessage === 'string' ? assistant.errorMessage.trim() : ''
+    const detail = rawDetail.length > 200 ? rawDetail.slice(0, 199).trimEnd() + '…' : (rawDetail || 'provider error')
+    return {
+      entries: [...event.entries, {
+        type: 'custom_message',
+        customType: STALL_CUSTOM_TYPE,
+        display: false,
+        content: `[plan review]\nExecutor turn failed with a provider error (${detail}). Review the error and prior progress, then call exit_plan_mode with a revised plan or answer the user directly.`,
+      }],
+      continue: true,
     }
   })
 

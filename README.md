@@ -127,10 +127,9 @@ Run `/orchestrator-create`, choose a planner and an executor from available dire
 <details>
 <summary>Reasoning effort and planner-dictated executor effort</summary>
 
-When calling `exit_plan_mode`, the planner can optionally pass `effort` (`off`, `low`, `medium`, or `high`) to tune executor reasoning effort per handoff—leaning toward lower effort because large changes get reviewer checks and failures escalate back to Plan mode:
+When calling `exit_plan_mode`, the planner can optionally pass `effort` (`low`, `medium`, or `high`) to tune executor reasoning effort per handoff—leaning toward lower effort because large changes get reviewer checks and failures escalate back to Plan mode:
 
-- **`off`:** Straightforward plans where exact edits or commands are already spelled out (mechanical edits, git/release commands, previews/demos, or routine checks).
-- **`low`:** Default for most concrete plans, CLI/API ops, and well-specified edits.
+- **`low`:** Default floor for straightforward plans, mechanical edits, git/release commands, previews/demos, routine checks, CLI/API ops, and most concrete well-specified edits.
 - **`medium`:** Multi-file implementation, refactors, red-green TDD cycles, or work needing local judgment.
 - **`high`:** Post-review/post-stall retries or unusually tricky debugging where lower effort isn't enough.
 
@@ -156,7 +155,7 @@ For mixed pairs and custom pairs, the selected thinking level acts as both the p
 | `/orchestrator-limit` | Show or set the maximum planner-to-executor handoffs per user request (`<N>` or `unlimited`, persisted). |
 | `/orchestrator-stall-limit` | Show or set failing executor rounds or consecutive failing command runs before returning to Plan mode (`<N>` or `unlimited`, default `5`, persisted). |
 | `/orchestrator-review` | Show or toggle planned read-only review delegate passes on large/multi-file changes (`<on\|off>`, default `on`, persisted). |
-| `/orchestrator-signoff` | Show or toggle planner final sign-off after non-`off` executor completions (`<on\|off>`, default `on`, persisted). |
+| `/orchestrator-signoff` | Show or toggle planner final sign-off after executor completions (`<on\|off>`, default `on`, persisted). |
 | `/orchestrator-checkin` | Show or set periodic planner progress check-in interval during Execute mode (`<minutes\|off>`, default `4m`, persisted). |
 | `/orchestrator-stats` | Show timing, calls, split handoff/review/stall counts, effort counts, cost & estimated savings, cache share, and top models/tools (`json` for raw output). |
 | `/orchestrator-tune-plugins` | Inspect or apply recommended compatibility settings for detected plugins (`check` for dry-run, `apply` for non-interactive, omit to confirm). |
@@ -172,12 +171,12 @@ Slash-command changes to `/orchestrator-limit`, `/orchestrator-stall-limit`, `/o
 ### Configuration options: pros and cons
 
 - **Planner final sign-off (`/orchestrator-signoff <on|off>` · `PI_ORCHESTRATOR_PLANNER_SIGNOFF`, default `on`):**
-  - *When `on` (default):* When the executor completes a non-`off` handoff cleanly, `turn_end` returns control to Plan mode so the planner verifies the results/diff against the plan and writes the final user-facing reply (or issues a targeted follow-up edit if something was missed). Straightforward `effort: "off"` handoffs skip sign-off and finish directly.
+  - *When `on` (default):* When the executor completes a handoff cleanly, `turn_end` returns control to Plan mode so the planner verifies the results/diff against the plan and writes the final user-facing reply (or issues a targeted follow-up edit if something was missed).
   - **Pros:** Keeps final verification, caveats, and user-facing synthesis on the stronger planner model.
-  - **Cons:** Adds one planner turn at the end of non-`off` tasks. Toggle `/orchestrator-signoff off` when you want the executor to reply directly.
+  - **Cons:** Adds one planner turn at the end of executed tasks. Toggle `/orchestrator-signoff off` when you want the executor to reply directly.
 
 - **Periodic planner check-in (`/orchestrator-checkin <minutes|off>` · `PI_ORCHESTRATOR_CHECKIN_MINUTES`, default `4m`):**
-  - *When enabled (default `4m`):* After `N` minutes of continuous Execute work on a non-`off` handoff (with no pending background delegates and handoff limit not reached), `turn_end` hands control briefly back to Plan mode via `orchestrator-plan-checkin` (not counted as a stall) so the planner posts a 1–2 sentence progress update, checks for drift, and sends a terse delta handoff for remaining steps (without restating unchanged sections).
+  - *When enabled (default `4m`):* After `N` minutes of continuous Execute work (with no pending background delegates and handoff limit not reached), `turn_end` hands control briefly back to Plan mode via `orchestrator-plan-checkin` (not counted as a stall) so the planner posts a 1–2 sentence progress update, checks for drift, and sends a terse delta handoff for remaining steps (without restating unchanged sections).
   - **Pros:** Keeps the planner's ~5-minute prompt cache warm (often cheaper than a cold >5m final sign-off miss) while giving visible progress updates and mid-run course correction on long tasks.
   - **Cons:** Adds one brief planner turn every `N` minutes during long execution runs; disable with `/orchestrator-checkin off`.
 

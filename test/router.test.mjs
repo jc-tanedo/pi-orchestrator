@@ -22,6 +22,7 @@ import {
   exitPlanResultText,
   isCheckinDue,
   isDelegateNotice,
+  isExecutorTurnError,
   isPlannerSignoff,
   isStallRound,
   isStandaloneHandoff,
@@ -38,7 +39,7 @@ test('router constants and protocol prompt describe two-phase orchestration', ()
   assert.deepEqual(INITIAL_STATE, { phase: 'plan', failures: 0, handoffs: 0 })
   assert.equal(Object.isFrozen(INITIAL_STATE), true)
   assert.equal(DEFAULT_STALL_LIMIT, 5)
-  assert.deepEqual(EXECUTOR_EFFORTS, ['off', 'low', 'medium', 'high'])
+  assert.deepEqual(EXECUTOR_EFFORTS, ['low', 'medium', 'high'])
   assert.equal(Object.isFrozen(EXECUTOR_EFFORTS), true)
   assert.equal(EXIT_PLAN_TOOL, 'exit_plan_mode')
   assert.equal(REVIEW_TOOL, 'request_plan_review')
@@ -51,7 +52,7 @@ test('router constants and protocol prompt describe two-phase orchestration', ()
   assert.match(PROTOCOL_PROMPT, /Re-plan if/)
   assert.match(PROTOCOL_PROMPT, /repeated consecutive failing tool rounds/i)
   assert.match(PROTOCOL_PROMPT, /\beffort\b/i)
-  assert.match(PROTOCOL_PROMPT, /\boff\b.*\blow\b.*\bmedium\b.*\bhigh\b/is)
+  assert.match(PROTOCOL_PROMPT, /\blow\b.*\bmedium\b.*\bhigh\b/is)
   assert.match(PROTOCOL_PROMPT, /lean toward lower effort/i)
 })
 
@@ -240,7 +241,7 @@ test('nextState and isStallRound transition between plan and execute phases', ()
 })
 
 test('exitPlanEffort, capThinkingLevel, and executorEffort state lifecycle work as specified', () => {
-  assert.equal(exitPlanEffort([{ type: 'toolCall', name: EXIT_PLAN_TOOL, arguments: { plan: 'x', effort: 'off' } }]), 'off')
+  assert.equal(exitPlanEffort([{ type: 'toolCall', name: EXIT_PLAN_TOOL, arguments: { plan: 'x', effort: 'off' } }]), undefined)
   assert.equal(exitPlanEffort([{ type: 'toolCall', name: EXIT_PLAN_TOOL, arguments: { plan: 'x', effort: 'low' } }]), 'low')
   assert.equal(exitPlanEffort([{ type: 'toolCall', name: EXIT_PLAN_TOOL, arguments: { plan: 'x' } }]), undefined)
   assert.equal(exitPlanEffort([{ type: 'toolCall', name: EXIT_PLAN_TOOL, arguments: { plan: 'x', effort: 'max' } }]), undefined)
@@ -261,11 +262,9 @@ test('exitPlanEffort, capThinkingLevel, and executorEffort state lifecycle work 
   const denials = new Set()
   const exitResult = [{ toolCallId: 'e1', toolName: EXIT_PLAN_TOOL, isError: false }]
 
-  // Valid executorEffort stored on standalone handoff (including off)
+  // Invalid 'off' executorEffort is ignored (floored at low)
   const execWithOff = nextState(INITIAL_STATE, exitResult, denials, true, { executorEffort: 'off' })
-  assert.deepEqual(execWithOff, { phase: 'execute', failures: 0, handoffs: 1, executorEffort: 'off' })
-  const failedOff = nextState(execWithOff, [{ toolCallId: 'f0', toolName: 'read', isError: true }], denials)
-  assert.deepEqual(failedOff, { phase: 'execute', failures: 1, handoffs: 1, executorEffort: 'off' })
+  assert.deepEqual(execWithOff, { phase: 'execute', failures: 0, handoffs: 1 })
 
   const execWithEffort = nextState(INITIAL_STATE, exitResult, denials, true, { executorEffort: 'low' })
   assert.deepEqual(execWithEffort, { phase: 'execute', failures: 0, handoffs: 1, executorEffort: 'low' })
@@ -363,9 +362,9 @@ test('protocol prompt and exit_plan_mode copy require grounded prescriptive plan
   assert.match(PROTOCOL_PROMPT, /inspect the relevant files, symbols, callers, and tests/i)
   assert.match(PROTOCOL_PROMPT, /prescriptive, self-contained plan/i)
   assert.match(PROTOCOL_PROMPT, /rephrase of the user's request/i)
-  assert.match(PROTOCOL_PROMPT, /off for straightforward plans where exact edits or commands are already spelled out/i)
-  assert.match(PROTOCOL_PROMPT, /low by default/i)
+  assert.match(PROTOCOL_PROMPT, /low by default for straightforward plans/i)
   assert.match(PROTOCOL_PROMPT, /high only for post-review\/post-stall retries/i)
+  assert.doesNotMatch(PROTOCOL_PROMPT, /off for straightforward plans/i)
   assert.match(PROTOCOL_PROMPT, /Treat the latest plan as authoritative/i)
   assert.match(PROTOCOL_PROMPT, /silently redesigning/i)
   assert.match(PROTOCOL_PROMPT, /contradicts plan assumptions/i)
@@ -564,13 +563,10 @@ test('isPlannerSignoff, execute tool blocks, and planner-influence prompt guidan
   const textOnly = [{ type: 'text', text: 'Implemented and verified.' }]
   const withToolCall = [{ type: 'toolCall', name: 'bash', arguments: { command: 'npm test' } }]
 
-  // Non-off clean completion in execute mode triggers planner sign-off when enabled
+  // Clean completion in execute mode triggers planner sign-off when enabled
   assert.equal(isPlannerSignoff({ phase: 'execute', failures: 0, handoffs: 1 }, textOnly, [], true), true)
   assert.equal(isPlannerSignoff({ phase: 'execute', failures: 0, handoffs: 1, executorEffort: 'low' }, textOnly, [], true), true)
   assert.equal(isPlannerSignoff({ phase: 'execute', failures: 0, handoffs: 1, executorEffort: 'medium' }, textOnly, [], true), true)
-
-  // effort: 'off' skips sign-off for zero-overhead mechanical tasks
-  assert.equal(isPlannerSignoff({ phase: 'execute', failures: 0, handoffs: 1, executorEffort: 'off' }, textOnly, [], true), false)
 
   // Disabled when plannerSignoff is false
   assert.equal(isPlannerSignoff({ phase: 'execute', failures: 0, handoffs: 1 }, textOnly, [], false), false)
@@ -613,8 +609,7 @@ test('isCheckinDue triggers only after elapsed execute time with no pending dele
   // Disabled when checkinMinutes is 0 / off
   assert.equal(isCheckinDue(execState, okResult, { elapsedMs: 600_000, checkinMinutes: 0 }), false)
 
-  // Skipped for effort: 'off', plan phase, pending delegates, text-only turn, or reached maxAttempts
-  assert.equal(isCheckinDue({ ...execState, executorEffort: 'off' }, okResult, { elapsedMs: 600_000, checkinMinutes: 4 }), false)
+  // Skipped for plan phase, pending delegates, text-only turn, or reached maxAttempts
   assert.equal(isCheckinDue({ phase: 'plan', failures: 0, handoffs: 1 }, okResult, { elapsedMs: 600_000, checkinMinutes: 4 }), false)
   assert.equal(isCheckinDue(execState, okResult, { elapsedMs: 600_000, checkinMinutes: 4, pendingDelegates: 1 }), false)
   assert.equal(isCheckinDue(execState, [], { elapsedMs: 600_000, checkinMinutes: 4 }), false)
@@ -627,6 +622,17 @@ test('isCheckinDue triggers only after elapsed execute time with no pending dele
   assert.match(PROTOCOL_PROMPT, /terse delta handoff.*without restating unchanged sections/i)
   assert.match(PROTOCOL_PROMPT, /keep the same or lower effort unless a concrete blocker warrants raising it/i)
   assert.match(EXIT_PLAN_PLAN_DESCRIPTION, /scheduled check-in.*terse delta handoff/i)
+})
+
+test('isExecutorTurnError detects execute-phase provider errors without looping on plan errors', () => {
+  const errMsg = { role: 'assistant', stopReason: 'error', errorMessage: 'invalid_prompt' }
+  const okMsg = { role: 'assistant', stopReason: 'stop' }
+  assert.equal(isExecutorTurnError({ phase: 'execute', failures: 1, handoffs: 1 }, 'error', errMsg), true)
+  assert.equal(isExecutorTurnError({ phase: 'execute', failures: 0, handoffs: 1 }, 'error', errMsg), true)
+  assert.equal(isExecutorTurnError({ phase: 'plan', failures: 0, handoffs: 1 }, 'error', errMsg), false)
+  assert.equal(isExecutorTurnError({ phase: 'execute', failures: 0, handoffs: 1 }, 'completed', okMsg), false)
+  assert.equal(isExecutorTurnError({ phase: 'execute', failures: 0, handoffs: 1 }, 'aborted', { stopReason: 'aborted' }), false)
+  assert.equal(isExecutorTurnError({ phase: 'execute', failures: 0, handoffs: 1 }, 'error', errMsg, Infinity), false)
 })
 
 test('executor guidance gives the Pi bash timeout in seconds with a ten-minute example', () => {
