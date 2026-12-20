@@ -127,11 +127,12 @@ Run `/orchestrator-create`, choose a planner and an executor from available dire
 <details>
 <summary>Reasoning effort and planner-dictated executor effort</summary>
 
-When calling `exit_plan_mode`, the planner can optionally pass `effort` (`low`, `medium`, or `high`) to tune executor reasoning effort per handoff:
+When calling `exit_plan_mode`, the planner can optionally pass `effort` (`off`, `low`, `medium`, or `high`) to tune executor reasoning effort per handoff—leaning toward lower effort because large changes get reviewer checks and failures escalate back to Plan mode:
 
-- **`low`:** Mechanical edits already spelled out in the plan, git/release commands, routine status/config checks, or predefined verification.
-- **`medium`:** Standard multi-file implementation, refactors, red-green TDD cycles, or straightforward debugging.
-- **`high`:** Complex or open-ended debugging, tricky invariants/state machines/binary formats, or retrying after a stall or `[plan review]`.
+- **`off`:** Straightforward plans where exact edits or commands are already spelled out (mechanical edits, git/release commands, previews/demos, or routine checks).
+- **`low`:** Default for most concrete plans, CLI/API ops, and well-specified edits.
+- **`medium`:** Multi-file implementation, refactors, red-green TDD cycles, or work needing local judgment.
+- **`high`:** Post-review/post-stall retries or unusually tricky debugging where lower effort isn't enough.
 
 Requested executor effort is always **capped at your selected Pi thinking level** (and falls back to it when omitted). For built-in same-model pairs (`astra-astra`, `fable-fable`, `opus-opus`), Pi's thinking level selects the planner/executor preset before capping:
 

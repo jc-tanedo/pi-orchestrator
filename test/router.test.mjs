@@ -31,7 +31,7 @@ test('router constants and protocol prompt describe two-phase orchestration', ()
   assert.deepEqual(INITIAL_STATE, { phase: 'plan', failures: 0, handoffs: 0 })
   assert.equal(Object.isFrozen(INITIAL_STATE), true)
   assert.equal(DEFAULT_STALL_LIMIT, 5)
-  assert.deepEqual(EXECUTOR_EFFORTS, ['low', 'medium', 'high'])
+  assert.deepEqual(EXECUTOR_EFFORTS, ['off', 'low', 'medium', 'high'])
   assert.equal(Object.isFrozen(EXECUTOR_EFFORTS), true)
   assert.equal(EXIT_PLAN_TOOL, 'exit_plan_mode')
   assert.equal(REVIEW_TOOL, 'request_plan_review')
@@ -44,7 +44,8 @@ test('router constants and protocol prompt describe two-phase orchestration', ()
   assert.match(PROTOCOL_PROMPT, /Re-plan if/)
   assert.match(PROTOCOL_PROMPT, /repeated consecutive failing tool rounds/i)
   assert.match(PROTOCOL_PROMPT, /\beffort\b/i)
-  assert.match(PROTOCOL_PROMPT, /\blow\b.*\bmedium\b.*\bhigh\b/is)
+  assert.match(PROTOCOL_PROMPT, /\boff\b.*\blow\b.*\bmedium\b.*\bhigh\b/is)
+  assert.match(PROTOCOL_PROMPT, /lean toward lower effort/i)
 })
 
 test('protocol prompt keeps routine checks and TDD runs in execute mode with fail-fast verification', () => {
@@ -232,12 +233,16 @@ test('nextState and isStallRound transition between plan and execute phases', ()
 })
 
 test('exitPlanEffort, capThinkingLevel, and executorEffort state lifecycle work as specified', () => {
+  assert.equal(exitPlanEffort([{ type: 'toolCall', name: EXIT_PLAN_TOOL, arguments: { plan: 'x', effort: 'off' } }]), 'off')
   assert.equal(exitPlanEffort([{ type: 'toolCall', name: EXIT_PLAN_TOOL, arguments: { plan: 'x', effort: 'low' } }]), 'low')
   assert.equal(exitPlanEffort([{ type: 'toolCall', name: EXIT_PLAN_TOOL, arguments: { plan: 'x' } }]), undefined)
   assert.equal(exitPlanEffort([{ type: 'toolCall', name: EXIT_PLAN_TOOL, arguments: { plan: 'x', effort: 'max' } }]), undefined)
   assert.equal(exitPlanEffort([{ type: 'toolCall', name: EXIT_PLAN_TOOL, arguments: { plan: 'x', effort: 'invalid' } }]), undefined)
   assert.equal(exitPlanEffort([{ type: 'toolCall', name: 'read', arguments: { path: 'a' } }]), undefined)
 
+  assert.equal(capThinkingLevel('off', 'high'), 'off')
+  assert.equal(capThinkingLevel('off', 'low'), 'off')
+  assert.equal(capThinkingLevel('off', 'off'), 'off')
   assert.equal(capThinkingLevel('low', 'high'), 'low')
   assert.equal(capThinkingLevel('high', 'medium'), 'medium')
   assert.equal(capThinkingLevel('high', 'low'), 'low')
@@ -249,7 +254,12 @@ test('exitPlanEffort, capThinkingLevel, and executorEffort state lifecycle work 
   const denials = new Set()
   const exitResult = [{ toolCallId: 'e1', toolName: EXIT_PLAN_TOOL, isError: false }]
 
-  // Valid executorEffort stored on standalone handoff
+  // Valid executorEffort stored on standalone handoff (including off)
+  const execWithOff = nextState(INITIAL_STATE, exitResult, denials, true, { executorEffort: 'off' })
+  assert.deepEqual(execWithOff, { phase: 'execute', failures: 0, handoffs: 1, executorEffort: 'off' })
+  const failedOff = nextState(execWithOff, [{ toolCallId: 'f0', toolName: 'read', isError: true }], denials)
+  assert.deepEqual(failedOff, { phase: 'execute', failures: 1, handoffs: 1, executorEffort: 'off' })
+
   const execWithEffort = nextState(INITIAL_STATE, exitResult, denials, true, { executorEffort: 'low' })
   assert.deepEqual(execWithEffort, { phase: 'execute', failures: 0, handoffs: 1, executorEffort: 'low' })
 
@@ -346,7 +356,9 @@ test('protocol prompt and exit_plan_mode copy require grounded prescriptive plan
   assert.match(PROTOCOL_PROMPT, /inspect the relevant files, symbols, callers, and tests/i)
   assert.match(PROTOCOL_PROMPT, /prescriptive, self-contained plan/i)
   assert.match(PROTOCOL_PROMPT, /rephrase of the user's request/i)
-  assert.match(PROTOCOL_PROMPT, /low only when exact edits\/commands are already spelled out/i)
+  assert.match(PROTOCOL_PROMPT, /off for straightforward plans where exact edits or commands are already spelled out/i)
+  assert.match(PROTOCOL_PROMPT, /low by default/i)
+  assert.match(PROTOCOL_PROMPT, /high only for post-review\/post-stall retries/i)
   assert.match(PROTOCOL_PROMPT, /Treat the latest plan as authoritative/i)
   assert.match(PROTOCOL_PROMPT, /silently redesigning/i)
   assert.match(PROTOCOL_PROMPT, /contradicts plan assumptions/i)

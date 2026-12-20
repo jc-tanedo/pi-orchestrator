@@ -865,6 +865,7 @@ test('planner exit_plan_mode effort controls executor thinking level capped at s
     exitPlan, null,
     exitPlanWith('high'), null,
     exitPlanWith('low'), null,
+    exitPlanWith('off'), null,
   ])
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   await rpc('set_thinking_level', { level: 'high' })
@@ -883,11 +884,16 @@ test('planner exit_plan_mode effort controls executor thinking level capped at s
   const p4 = assistantPayloads(await rpc('prompt', { message: 'Lower than cap stays low' }))
   assert.deepEqual(p4.map(p => p.effort), ['medium', 'low'])
 
-  const astraHighRpc = session(t, [exitPlanWith('low'), null])
+  const p5 = assistantPayloads(await rpc('prompt', { message: 'Straightforward task disables thinking' }))
+  assert.deepEqual(p5.map(p => p.effort), ['medium', undefined])
+
+  const astraHighRpc = session(t, [exitPlanWith('low'), null, exitPlanWith('off'), null])
   await astraHighRpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
   await astraHighRpc('set_thinking_level', { level: 'high' })
   const sameHigh = assistantPayloads(await astraHighRpc('prompt', { message: 'Same model high -> low' }))
   assert.deepEqual(sameHigh.map(p => p.effort), ['max', 'low'])
+  const sameOff = assistantPayloads(await astraHighRpc('prompt', { message: 'Same model high -> off' }))
+  assert.deepEqual(sameOff.map(p => p.effort), ['max', undefined])
 
   const astraMedRpc = session(t, [exitPlanWith('high'), null])
   await astraMedRpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })

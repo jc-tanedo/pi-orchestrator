@@ -204,7 +204,7 @@ export default function orchestrator(pi) {
       effort: Type.Optional(Type.Union(
         EXECUTOR_EFFORTS.map(level => Type.Literal(level)),
         {
-          description: 'Optional executor reasoning effort (capped at the selected thinking level): low only when exact edits/commands are already spelled out (mechanical edits/git/routine checks), medium for standard implementation/TDD, high for complex debugging, tricky invariants, or post-stall retries.',
+          description: 'Optional executor reasoning effort (capped at the selected thinking level)—lean lower since reviewers and plan-review escalation catch issues: off for straightforward mechanical edits/commands/git/routine checks, low by default for most concrete plans and well-specified edits, medium for multi-file implementation/TDD, high only for post-review/post-stall retries or unusually tricky debugging.',
         },
       )),
     }),
