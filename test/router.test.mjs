@@ -1,7 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  CHECKIN_CUSTOM_TYPE,
   COMMAND_TOOLS,
+  DEFAULT_CHECKIN_MINUTES,
   DEFAULT_STALL_LIMIT,
   EDIT_TOOLS,
   EXECUTOR_EFFORTS,
@@ -12,14 +14,19 @@ import {
   PROTOCOL_PROMPT,
   REVIEW_TOOL,
   REVIEW_TOOL_DESCRIPTION,
+  SIGNOFF_CUSTOM_TYPE,
   STALL_CUSTOM_TYPE,
   blockReason,
   capThinkingLevel,
   exitPlanEffort,
+  exitPlanResultText,
+  isCheckinDue,
   isDelegateNotice,
+  isPlannerSignoff,
   isStallRound,
   isStandaloneHandoff,
   isToolFailure,
+  isUnresolvedSurrender,
   nextState,
   noticeOnly,
   protocolPrompt,
@@ -519,6 +526,102 @@ test('nextState and stallReason detect edit-fail command thrash loops while keep
   // Pure consecutive non-command failures report 'consecutive'
   const nearConsec = { phase: 'execute', failures: 1, handoffs: 1 }
   assert.equal(stallReason(nearConsec, [{ toolCallId: 'f2', toolName: 'read', isError: true }], denials, true, 2), 'consecutive')
+})
+
+test('isUnresolvedSurrender detects execute-phase text replies after unresolved failures', () => {
+  const textOnly = [{ type: 'text', text: 'Could not connect to service.' }]
+  const withToolCall = [{ type: 'text', text: 'Retrying' }, { type: 'toolCall', name: 'read', arguments: { path: 'a' } }]
+
+  // Execute phase text-only reply with unresolved failures or commandFailures
+  assert.equal(isUnresolvedSurrender({ phase: 'execute', failures: 2, handoffs: 1 }, textOnly, []), true)
+  assert.equal(isUnresolvedSurrender({ phase: 'execute', failures: 0, commandFailures: 1, handoffs: 1 }, textOnly, []), true)
+
+  // Clean completion (no unresolved failures) -> false
+  assert.equal(isUnresolvedSurrender({ phase: 'execute', failures: 0, handoffs: 1 }, textOnly, []), false)
+  assert.equal(isUnresolvedSurrender({ phase: 'execute', failures: 0, commandFailures: 0, handoffs: 1 }, textOnly, []), false)
+
+  // Plan phase -> false
+  assert.equal(isUnresolvedSurrender({ phase: 'plan', failures: 2, handoffs: 1 }, textOnly, []), false)
+
+  // Still making tool calls / has tool results -> false
+  assert.equal(isUnresolvedSurrender({ phase: 'execute', failures: 2, handoffs: 1 }, withToolCall, []), false)
+  assert.equal(isUnresolvedSurrender({ phase: 'execute', failures: 2, handoffs: 1 }, textOnly, [{ toolCallId: 'c1', toolName: 'read', isError: true }]), false)
+
+  // Disabled when stallLimit is Infinity
+  assert.equal(isUnresolvedSurrender({ phase: 'execute', failures: 2, handoffs: 1 }, textOnly, [], Infinity), false)
+})
+
+test('protocol prompt and exit_plan_mode require diagnosing investigative/conditional ops in plan mode', () => {
+  assert.match(PROTOCOL_PROMPT, /investigative or conditional ops/i)
+  assert.match(PROTOCOL_PROMPT, /confirm endpoints, credentials, actual state, and root cause in Plan mode first/i)
+  assert.match(PROTOCOL_PROMPT, /only call exit_plan_mode once the exact mutation is known/i)
+  assert.match(EXIT_PLAN_PLAN_DESCRIPTION, /investigative or conditional ops/i)
+  assert.match(EXIT_PLAN_PLAN_DESCRIPTION, /never hand off an open-ended "check and fix if needed" plan/i)
+})
+
+test('isPlannerSignoff, execute tool blocks, and planner-influence prompt guidance work as specified', () => {
+  assert.equal(SIGNOFF_CUSTOM_TYPE, 'orchestrator-plan-signoff')
+  const textOnly = [{ type: 'text', text: 'Implemented and verified.' }]
+  const withToolCall = [{ type: 'toolCall', name: 'bash', arguments: { command: 'npm test' } }]
+
+  // Non-off clean completion in execute mode triggers planner sign-off when enabled
+  assert.equal(isPlannerSignoff({ phase: 'execute', failures: 0, handoffs: 1 }, textOnly, [], true), true)
+  assert.equal(isPlannerSignoff({ phase: 'execute', failures: 0, handoffs: 1, executorEffort: 'low' }, textOnly, [], true), true)
+  assert.equal(isPlannerSignoff({ phase: 'execute', failures: 0, handoffs: 1, executorEffort: 'medium' }, textOnly, [], true), true)
+
+  // effort: 'off' skips sign-off for zero-overhead mechanical tasks
+  assert.equal(isPlannerSignoff({ phase: 'execute', failures: 0, handoffs: 1, executorEffort: 'off' }, textOnly, [], true), false)
+
+  // Disabled when plannerSignoff is false
+  assert.equal(isPlannerSignoff({ phase: 'execute', failures: 0, handoffs: 1 }, textOnly, [], false), false)
+
+  // Never triggers on plan phase, unresolved failures (handled by surrender), or tool-calling turns
+  assert.equal(isPlannerSignoff({ phase: 'plan', failures: 0, handoffs: 1 }, textOnly, [], true), false)
+  assert.equal(isPlannerSignoff({ phase: 'execute', failures: 1, handoffs: 1 }, textOnly, [], true), false)
+  assert.equal(isPlannerSignoff({ phase: 'execute', failures: 0, commandFailures: 1, handoffs: 1 }, textOnly, [], true), false)
+  assert.equal(isPlannerSignoff({ phase: 'execute', failures: 0, handoffs: 1 }, withToolCall, [], true), false)
+  assert.equal(isPlannerSignoff({ phase: 'execute', failures: 0, handoffs: 1 }, textOnly, [{ toolCallId: 'c1', toolName: 'bash', isError: false }], true), false)
+
+  // Execute mode blocks tool_search and researcher delegates, while allowing them in plan mode and allowing reviewer/worker in execute
+  assert.equal(blockReason('plan', 'tool_search', 0, Infinity), undefined)
+  assert.match(blockReason('execute', 'tool_search', 1, Infinity), /plan mode/i)
+  assert.equal(blockReason('plan', 'acp_delegate', 0, Infinity, { agent: 'researcher' }), undefined)
+  assert.match(blockReason('execute', 'acp_delegate', 1, Infinity, { agent: 'researcher' }), /plan mode/i)
+  assert.match(blockReason('execute', 'acp_delegate', 1, Infinity, { agent: 'Researcher' }), /plan mode/i)
+  assert.equal(blockReason('execute', 'acp_delegate', 1, Infinity, { agent: 'reviewer' }), undefined)
+  assert.equal(blockReason('execute', 'acp_delegate', 1, Infinity, { agent: 'worker' }), undefined)
+
+  // Prompt guidance reflects planner-owned sign-off, reviewer defect triage, and narrowed execute scope
+  assert.match(PROTOCOL_PROMPT, /focus Execute on generating code, editing files, and running the planned commands\/tests/i)
+  assert.match(PROTOCOL_PROMPT, /blocking or non-trivial defect.*request_plan_review/i)
+  assert.match(PROTOCOL_PROMPT, /returns to Plan mode for final verification and the user-facing reply/i)
+  assert.match(exitPlanResultText(true), /brief factual summary.*final verification and user reply/i)
+  assert.match(exitPlanResultText(false), /reply directly to the user when complete/i)
+  assert.doesNotMatch(protocolPrompt({ plannerSignoff: false }), /returns to Plan mode for final verification/i)
+})
+
+test('isCheckinDue triggers only after elapsed execute time with no pending delegates or handoff limit reached', () => {
+  assert.equal(CHECKIN_CUSTOM_TYPE, 'orchestrator-plan-checkin')
+  assert.equal(DEFAULT_CHECKIN_MINUTES, 4)
+  const okResult = [{ toolCallId: 'c1', toolName: 'bash', isError: false }]
+  const execState = { phase: 'execute', failures: 0, handoffs: 1, executorEffort: 'medium' }
+
+  // Triggers at >= 4m elapsed
+  assert.equal(isCheckinDue(execState, okResult, { elapsedMs: 240_000, checkinMinutes: 4 }), true)
+  assert.equal(isCheckinDue(execState, okResult, { elapsedMs: 239_999, checkinMinutes: 4 }), false)
+
+  // Disabled when checkinMinutes is 0 / off
+  assert.equal(isCheckinDue(execState, okResult, { elapsedMs: 600_000, checkinMinutes: 0 }), false)
+
+  // Skipped for effort: 'off', plan phase, pending delegates, text-only turn, or reached maxAttempts
+  assert.equal(isCheckinDue({ ...execState, executorEffort: 'off' }, okResult, { elapsedMs: 600_000, checkinMinutes: 4 }), false)
+  assert.equal(isCheckinDue({ phase: 'plan', failures: 0, handoffs: 1 }, okResult, { elapsedMs: 600_000, checkinMinutes: 4 }), false)
+  assert.equal(isCheckinDue(execState, okResult, { elapsedMs: 600_000, checkinMinutes: 4, pendingDelegates: 1 }), false)
+  assert.equal(isCheckinDue(execState, [], { elapsedMs: 600_000, checkinMinutes: 4 }), false)
+  assert.equal(isCheckinDue(execState, okResult, { elapsedMs: 600_000, checkinMinutes: 4, maxAttempts: 1 }), false)
+
+  // Skipped when already returning via request_plan_review
+  assert.equal(isCheckinDue(execState, [{ toolCallId: 'r1', toolName: REVIEW_TOOL, isError: false }], { elapsedMs: 600_000, checkinMinutes: 4 }), false)
 })
 
 test('executor guidance gives the Pi bash timeout in seconds with a ten-minute example', () => {

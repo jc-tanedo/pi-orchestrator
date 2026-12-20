@@ -156,19 +156,33 @@ For mixed pairs and custom pairs, the selected thinking level acts as both the p
 | `/orchestrator-limit` | Show or set the maximum planner-to-executor handoffs per user request (`<N>` or `unlimited`, persisted). |
 | `/orchestrator-stall-limit` | Show or set failing executor rounds or consecutive failing command runs before returning to Plan mode (`<N>` or `unlimited`, default `5`, persisted). |
 | `/orchestrator-review` | Show or toggle planned read-only review delegate passes on large/multi-file changes (`<on\|off>`, default `on`, persisted). |
+| `/orchestrator-signoff` | Show or toggle planner final sign-off after non-`off` executor completions (`<on\|off>`, default `on`, persisted). |
+| `/orchestrator-checkin` | Show or set periodic planner progress check-in interval during Execute mode (`<minutes\|off>`, default `4m`, persisted). |
 | `/orchestrator-stats` | Show timing, calls, split handoff/review/stall counts, effort counts, cost & estimated savings, cache share, and top models/tools (`json` for raw output). |
 | `/orchestrator-tune-plugins` | Inspect or apply recommended compatibility settings for detected plugins (`check` for dry-run, `apply` for non-interactive, omit to confirm). |
 | `/orchestrator-refresh` | Refresh orchestrator model versions from configured providers (`litellm`, `openai-codex`, `anthropic`). |
 | `PI_ORCHESTRATOR_MAX_ATTEMPTS` | Optional environment variable overriding the per-request handoff cap (positive integer or `unlimited`, default `unlimited`). |
 | `PI_ORCHESTRATOR_STALL_LIMIT` | Optional environment variable overriding the stall threshold (positive integer or `unlimited`, default `5`). |
 | `PI_ORCHESTRATOR_REVIEW_DELEGATE` | Optional environment variable overriding planned review delegate behavior (`on`/`off`, default `on`). |
+| `PI_ORCHESTRATOR_PLANNER_SIGNOFF` | Optional environment variable overriding planner final sign-off (`on`/`off`, default `on`). |
+| `PI_ORCHESTRATOR_CHECKIN_MINUTES` | Optional environment variable overriding the periodic planner check-in interval (positive minutes or `off`, default `4`). |
 
-Slash-command changes to `/orchestrator-limit`, `/orchestrator-stall-limit`, and `/orchestrator-review` persist to `<agentDir>/orchestrator.json` (`schemaVersion: 1`) across `/reload` and new sessions; valid environment variables take precedence over persisted values. While an orchestrator pair is selected, Pi's status bar displays the live phase, active effort, failure count, and pending delegates (e.g. `orchestrator: EXEC (medium) · fails 2/5`).
+Slash-command changes to `/orchestrator-limit`, `/orchestrator-stall-limit`, `/orchestrator-review`, `/orchestrator-signoff`, and `/orchestrator-checkin` persist to `<agentDir>/orchestrator.json` (`schemaVersion: 1`) across `/reload` and new sessions; valid environment variables take precedence over persisted values. While an orchestrator pair is selected, Pi's status bar displays the live phase, active effort, failure count, and pending delegates (e.g. `orchestrator: EXEC (medium) · fails 2/5`).
 
 ### Configuration options: pros and cons
 
+- **Planner final sign-off (`/orchestrator-signoff <on|off>` · `PI_ORCHESTRATOR_PLANNER_SIGNOFF`, default `on`):**
+  - *When `on` (default):* When the executor completes a non-`off` handoff cleanly, `turn_end` returns control to Plan mode so the planner verifies the results/diff against the plan and writes the final user-facing reply (or issues a targeted follow-up edit if something was missed). Straightforward `effort: "off"` handoffs skip sign-off and finish directly.
+  - **Pros:** Keeps final verification, caveats, and user-facing synthesis on the stronger planner model.
+  - **Cons:** Adds one planner turn at the end of non-`off` tasks. Toggle `/orchestrator-signoff off` when you want the executor to reply directly.
+
+- **Periodic planner check-in (`/orchestrator-checkin <minutes|off>` · `PI_ORCHESTRATOR_CHECKIN_MINUTES`, default `4m`):**
+  - *When enabled (default `4m`):* After `N` minutes of continuous Execute work on a non-`off` handoff (with no pending background delegates and handoff limit not reached), `turn_end` hands control briefly back to Plan mode via `orchestrator-plan-checkin` (not counted as a stall) so the planner posts a 1–2 sentence progress update, checks for drift, and hands back remaining steps.
+  - **Pros:** Keeps the planner's ~5-minute prompt cache warm (often cheaper than a cold >5m final sign-off miss) while giving visible progress updates and mid-run course correction on long tasks.
+  - **Cons:** Adds one brief planner turn every `N` minutes during long execution runs; disable with `/orchestrator-checkin off`.
+
 - **Planned review delegate pass (`/orchestrator-review <on|off>` · `PI_ORCHESTRATOR_REVIEW_DELEGATE`, default `on`):**
-  - *When `on` (default):* When a delegate tool (`acp_delegate`) is active in the session, Plan mode schedules one read-only review pass before slow verification on large or multi-file changes. For large changes, the prompt assigns 2–4 parallel reviewers to distinct risks. For a narrow multi-file change, it asks for one reviewer. The executor collects all findings and verifies reported blockers against the code. On vanilla Pi installs without a delegate tool, review delegate clauses are omitted automatically.
+  - *When `on` (default):* When a delegate tool (`acp_delegate`) is active in the session, Plan mode schedules one read-only review pass before slow verification on large or multi-file changes. For large changes, the prompt assigns 2–4 parallel reviewers to distinct risks. For a narrow multi-file change, it asks for one reviewer. If reviewers report blocking or non-trivial defects, Execute hands the reconciled findings back via `request_plan_review` so Plan mode triages them and prescribes exact fixes. On vanilla Pi installs without a delegate tool, review delegate clauses are omitted automatically.
   - **Pros:** Catches design bugs, subtle regressions, and dropped plan requirements in a clean context for a fraction of the cost of a full planner post-execution review (`~$0.05–$0.25` vs `~$0.40–$0.75+` on a large main-session prefix).
   - **Cons:** Parallel reviewers add token cost, and verification waits for the slowest reviewer. This feature requires a subagent extension (such as `billion-context` `acp_delegate`) to have effect; toggling `/orchestrator-review` mid-session changes the static `orchestrator` prompt section on the next turn (one-time prefix cache miss on that switch).
   - *When `off`:* Disables planned and executor-initiated review delegate passes unless you explicitly ask—faster and cheaper for rapid iteration or when you prefer reviewing diffs yourself.

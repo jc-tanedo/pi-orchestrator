@@ -35,6 +35,16 @@ export default function fakeModels(pi) {
     })
   }
 
+  pi.registerTool({
+    name: 'tool_search',
+    label: 'Tool Search',
+    description: 'Scripted MCP tool search',
+    parameters: { type: 'object', properties: { query: { type: 'string' } } },
+    async execute() {
+      return { content: [{ type: 'text', text: 'found tools' }] }
+    },
+  })
+
   if (process.env.DELEGATE_TOOLS === '1') {
     pi.on('session_start', () => {
       let delegateSeq = 0

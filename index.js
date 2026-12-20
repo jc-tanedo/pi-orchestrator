@@ -2,9 +2,11 @@ import { homedir } from 'node:os'
 import { Type } from 'typebox'
 import { getAgentDir } from '@earendil-works/pi-coding-agent'
 import {
+  formatCheckinMinutes,
   formatLimit,
   loadConfig,
   parseBooleanToggle,
+  parseCheckinMinutes,
   parsePositiveLimit,
   resolveSettings,
   saveConfig,
@@ -13,20 +15,26 @@ import { directModels, registerCustomPairs } from './custom-pairs.js'
 import { createDelegateTracker, expandDelegateOutput } from './delegates.js'
 import { applyPluginTuning, formatTuningSummary, planPluginTuning } from './plugin-settings.js'
 import {
+  CHECKIN_CUSTOM_TYPE,
+  DEFAULT_CHECKIN_MINUTES,
   DEFAULT_STALL_LIMIT,
   EXECUTOR_EFFORTS,
   EXIT_PLAN_PLAN_DESCRIPTION,
-  EXIT_PLAN_RESULT_TEXT,
   EXIT_PLAN_TOOL,
   INITIAL_STATE,
   REVIEW_TOOL,
   REVIEW_TOOL_DESCRIPTION,
+  SIGNOFF_CUSTOM_TYPE,
   STALL_CUSTOM_TYPE,
   blockReason,
   capThinkingLevel,
   exitPlanEffort,
+  exitPlanResultText,
+  isCheckinDue,
+  isPlannerSignoff,
   isStandaloneHandoff,
   isToolFailure,
+  isUnresolvedSurrender,
   nextState,
   noticeOnly,
   protocolPrompt,
@@ -129,9 +137,15 @@ function hasUnprocessedRound(ctx) {
 
 export default function orchestrator(pi) {
   const agentDir = getAgentDir()
-  let { maxAttempts, stallLimit, reviewDelegate } = resolveSettings({
+  let { maxAttempts, stallLimit, reviewDelegate, plannerSignoff, checkinMinutes } = resolveSettings({
     persisted: loadConfig(agentDir),
-    defaults: { maxAttempts: Infinity, stallLimit: DEFAULT_STALL_LIMIT, reviewDelegate: true },
+    defaults: {
+      maxAttempts: Infinity,
+      stallLimit: DEFAULT_STALL_LIMIT,
+      reviewDelegate: true,
+      plannerSignoff: true,
+      checkinMinutes: DEFAULT_CHECKIN_MINUTES,
+    },
   })
   const persistSetting = patch => {
     try {
@@ -146,10 +160,14 @@ export default function orchestrator(pi) {
   const policyDenials = new Set()
   const correctedTimeouts = new Set()
   let requestActive = false
+  let executeStartedAt = null
   let modelSnapshot = new Map()
   const pairPlanners = new Map()
 
-  const resetRunState = () => { requestActive = false }
+  const resetRunState = () => {
+    requestActive = false
+    executeStartedAt = null
+  }
   const hasTool = name => pi.getActiveTools().includes(name)
     || pi.getAllTools().some(tool => tool.name === name && tool.exposure !== 'hidden')
 
@@ -215,7 +233,7 @@ export default function orchestrator(pi) {
       return {
         content: [{
           type: 'text',
-          text: EXIT_PLAN_RESULT_TEXT,
+          text: exitPlanResultText(plannerSignoff),
         }],
         details: {},
       }
@@ -256,6 +274,7 @@ export default function orchestrator(pi) {
     pi.setActiveTools([...new Set([...active, EXIT_PLAN_TOOL, REVIEW_TOOL])])
     const prompt = protocolPrompt({
       reviewDelegate,
+      plannerSignoff,
       hasDelegateTool: hasTool('acp_delegate'),
       hasContextSearch: hasTool('ctx_search'),
       hasCodemode: hasTool('codemode'),
@@ -276,7 +295,7 @@ export default function orchestrator(pi) {
     if (!selected(ctx)) return
     if (!event.parentToolCallId) stats.toolCall(event.toolName)
     const state = branchState(ctx)
-    const reason = blockReason(state.phase, event.toolName, state.handoffs, maxAttempts)
+    const reason = blockReason(state.phase, event.toolName, state.handoffs, maxAttempts, event.input)
     if (reason) {
       policyDenials.add(event.toolCallId)
       stats.blocked()
@@ -317,22 +336,96 @@ export default function orchestrator(pi) {
 
   pi.on('turn_end', (event, ctx) => {
     if (!selected(ctx) || event.outcome !== 'completed') return
-    const handoff = isStandaloneHandoff(latestAssistant(ctx)?.content)
-    const reason = stallReason(branchState(ctx), event.toolResults, policyDenials, handoff, stallLimit)
-    if (!reason) return
-    stats.stall()
-    delegates.reset()
-    const summary = reason === 'command'
-      ? (stallLimit === 1 ? '1 failing command run without a passing command.' : `${stallLimit} failing command runs without a passing command.`)
-      : (stallLimit === 1 ? '1 executor tool round failed.' : `${stallLimit} consecutive executor tool rounds failed.`)
-    return {
-      entries: [...event.entries, {
-        type: 'custom_message',
-        customType: STALL_CUSTOM_TYPE,
-        display: false,
-        content: `[plan review]\n${summary} Review the errors above, compare against the plan, and either call exit_plan_mode with a revised plan or ask the user for a decision.`,
-      }],
-      continue: true,
+    const state = branchState(ctx)
+    const content = (event.message ?? latestAssistant(ctx))?.content
+    const handoff = isStandaloneHandoff(content)
+    const reason = stallReason(state, event.toolResults, policyDenials, handoff, stallLimit)
+    if (reason) {
+      executeStartedAt = null
+      stats.stall()
+      delegates.reset()
+      const summary = reason === 'command'
+        ? (stallLimit === 1 ? '1 failing command run without a passing command.' : `${stallLimit} failing command runs without a passing command.`)
+        : (stallLimit === 1 ? '1 executor tool round failed.' : `${stallLimit} consecutive executor tool rounds failed.`)
+      return {
+        entries: [...event.entries, {
+          type: 'custom_message',
+          customType: STALL_CUSTOM_TYPE,
+          display: false,
+          content: `[plan review]\n${summary} Review the errors above, compare against the plan, and either call exit_plan_mode with a revised plan or ask the user for a decision.`,
+        }],
+        continue: true,
+      }
+    }
+    if (isUnresolvedSurrender(state, content, event.toolResults, stallLimit)) {
+      executeStartedAt = null
+      stats.stall()
+      delegates.reset()
+      const next = { phase: 'plan', failures: 0, handoffs: state.handoffs }
+      pi.appendEntry('pi.virtual-model-state', {
+        provider: ctx.model.provider,
+        modelId: ctx.model.id,
+        state: next,
+      })
+      updateStatus(ctx, next)
+      return {
+        entries: [...event.entries, {
+          type: 'custom_message',
+          customType: STALL_CUSTOM_TYPE,
+          display: false,
+          content: '[plan review]\nExecutor stopped after unresolved tool failure(s) without calling request_plan_review. Review what failed, recover or revise the plan, or answer the user directly.',
+        }],
+        continue: true,
+      }
+    }
+    if (isPlannerSignoff(state, content, event.toolResults, plannerSignoff)) {
+      executeStartedAt = null
+      delegates.reset()
+      const next = { phase: 'plan', failures: 0, handoffs: state.handoffs }
+      pi.appendEntry('pi.virtual-model-state', {
+        provider: ctx.model.provider,
+        modelId: ctx.model.id,
+        state: next,
+      })
+      updateStatus(ctx, next)
+      return {
+        entries: [...event.entries, {
+          type: 'custom_message',
+          customType: SIGNOFF_CUSTOM_TYPE,
+          display: false,
+          content: '[plan review]\nExecutor finished the planned work. Verify the results and diff against the plan, then write the final reply to the user (or call exit_plan_mode if anything was missed).',
+        }],
+        continue: true,
+      }
+    }
+    const elapsedMs = executeStartedAt === null ? 0 : Date.now() - executeStartedAt
+    if (isCheckinDue(state, event.toolResults, {
+      elapsedMs,
+      checkinMinutes,
+      pendingDelegates: delegates.pendingCount(),
+      maxAttempts,
+      policyDenials,
+      standaloneHandoff: handoff,
+    })) {
+      executeStartedAt = null
+      delegates.reset()
+      const next = { phase: 'plan', failures: 0, handoffs: state.handoffs }
+      pi.appendEntry('pi.virtual-model-state', {
+        provider: ctx.model.provider,
+        modelId: ctx.model.id,
+        state: next,
+      })
+      updateStatus(ctx, next)
+      const label = formatCheckinMinutes(checkinMinutes)
+      return {
+        entries: [...event.entries, {
+          type: 'custom_message',
+          customType: CHECKIN_CUSTOM_TYPE,
+          display: false,
+          content: `[plan review]\nScheduled progress check-in (${label} elapsed in Execute mode). Briefly summarize progress so far for the user in 1-2 sentences, verify the executor is on track against the plan, and call exit_plan_mode with remaining steps (or answer directly if complete).`,
+        }],
+        continue: true,
+      }
     }
   })
 
@@ -423,6 +516,8 @@ export default function orchestrator(pi) {
             else if (state === base && base !== request.state) state = { ...base }
           }
           requestActive = true
+          if (state.phase === 'plan') executeStartedAt = null
+          else if (handoffAccepted || executeStartedAt === null) executeStartedAt = Date.now()
           const family = state.phase === 'execute' ? executor : planner
           const model = resolveModel(family)
           let plannerModel
@@ -515,6 +610,7 @@ export default function orchestrator(pi) {
       })
       policyDenials.clear()
       delegates.reset()
+      executeStartedAt = null
       updateStatus(ctx, next)
       const detail = reason
         ? `User requested replan: ${reason}`
@@ -588,6 +684,44 @@ export default function orchestrator(pi) {
       reviewDelegate = next
       persistSetting({ reviewDelegate: next })
       ctx.ui.notify(`Planned review delegate pass: ${reviewDelegate ? 'on' : 'off'}${suffix}`, 'info')
+    },
+  })
+
+  pi.registerCommand('orchestrator-signoff', {
+    description: 'Toggle planner final sign-off after non-off executor completions',
+    async handler(args, ctx) {
+      const input = args.trim()
+      if (!input) {
+        ctx.ui.notify(`Planner final sign-off: ${plannerSignoff ? 'on' : 'off'}. Use /orchestrator-signoff <on|off>.`, 'info')
+        return
+      }
+      const next = parseBooleanToggle(input)
+      if (next === undefined) {
+        ctx.ui.notify('Choose on or off; the current setting is unchanged.', 'error')
+        return
+      }
+      plannerSignoff = next
+      persistSetting({ plannerSignoff: next })
+      ctx.ui.notify(`Planner final sign-off: ${plannerSignoff ? 'on' : 'off'}`, 'info')
+    },
+  })
+
+  pi.registerCommand('orchestrator-checkin', {
+    description: 'Set periodic planner progress check-in interval during Execute mode (minutes or off)',
+    async handler(args, ctx) {
+      const input = args.trim()
+      if (!input) {
+        ctx.ui.notify(`Planner check-in interval: ${formatCheckinMinutes(checkinMinutes)}. Use /orchestrator-checkin <minutes|off>.`, 'info')
+        return
+      }
+      const next = parseCheckinMinutes(input)
+      if (next === undefined) {
+        ctx.ui.notify('Choose a positive number of minutes or off; the current interval is unchanged.', 'error')
+        return
+      }
+      checkinMinutes = next
+      persistSetting({ checkinMinutes: next })
+      ctx.ui.notify(`Planner check-in interval: ${formatCheckinMinutes(checkinMinutes)}`, 'info')
     },
   })
 

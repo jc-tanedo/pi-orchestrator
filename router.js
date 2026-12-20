@@ -1,7 +1,10 @@
 export const EXIT_PLAN_TOOL = 'exit_plan_mode'
 export const REVIEW_TOOL = 'request_plan_review'
 export const STALL_CUSTOM_TYPE = 'orchestrator-plan-review'
+export const SIGNOFF_CUSTOM_TYPE = 'orchestrator-plan-signoff'
+export const CHECKIN_CUSTOM_TYPE = 'orchestrator-plan-checkin'
 export const DEFAULT_STALL_LIMIT = 5
+export const DEFAULT_CHECKIN_MINUTES = 4
 export const EXECUTOR_EFFORTS = Object.freeze(['off', 'low', 'medium', 'high'])
 export const INITIAL_STATE = Object.freeze({ phase: 'plan', failures: 0, handoffs: 0 })
 export const EDIT_TOOLS = new Set(['edit', 'write', 'apply_patch'])
@@ -11,12 +14,19 @@ const normalizeExecutorEffort = value => (EXECUTOR_EFFORTS.includes(value) ? val
 
 const VERIFICATION_GUIDANCE = 'For a clear in-scope verification failure (lint, type error, command typo or wrong timeout units), make one local correction and rerun the failed gate once. Preserve scope, coverage, assertions and safeguards. Call request_plan_review immediately for an unclear cause, a design decision, a plan conflict or an explicit re-plan trigger, and if the retry fails.'
 
-export const EXIT_PLAN_PLAN_DESCRIPTION = 'Prescriptive, self-contained execution plan grounded in inspected code—not a rephrase of the user request and never an "inspect files and implement" or read-only bounce handoff solely to return via request_plan_review. Use 1-2 sentences only for mechanical operations, no-edit previews/demos, or edits whose exact files, symbols, changes, and verification commands are already spelled out earlier in context (approving high-level Q&A or direction does not qualify). For code changes, bug fixes, or refactors, specify exact target files and symbols, chosen design and invariants, ordered concrete edits (including key edge cases and tests), exact fail-fast verification commands covering every touched package/workspace with expected outcomes, pitfalls/non-goals, and a "Re-plan if:" list. Reserve "Re-plan if" for scope changes, missing decisions, invalid assumptions or unresolved failures. Leave routine verification corrections to Execute. Resolve blocking read-only prerequisites (versions, registry/API lookups, schemas) in Plan mode first rather than embedding them as step 1 of Execute.'
-export const EXIT_PLAN_RESULT_TEXT = 'Plan mode is now off. Treat the plan above as authoritative—follow its chosen approach, edits, and invariants in order, run its exact verification commands (never dismissing a failing gate as pre-existing without verifying against HEAD), verify every planned requirement and final-reply caveat is covered, and reply directly to the user when complete. ' + VERIFICATION_GUIDANCE + ' Call request_plan_review before editing if a non-trivial coding plan is too high-level (missing concrete target files/symbols, design/API choices, or verification commands), or if you hit a blocker, need a decision, find codebase reality contradicts the plan, or trigger a "Re-plan if" condition. Never reply to the user that the planned task could not be completed without first calling request_plan_review.'
+export const EXIT_PLAN_PLAN_DESCRIPTION = 'Prescriptive, self-contained execution plan grounded in inspected code—not a rephrase of the user request and never an "inspect files and implement" or read-only bounce handoff solely to return via request_plan_review. Use 1-2 sentences only for mechanical operations, no-edit previews/demos, or edits whose exact files, symbols, changes, and verification commands are already spelled out earlier in context (approving high-level Q&A or direction does not qualify). For code changes, bug fixes, or refactors, specify exact target files and symbols, chosen design and invariants, ordered concrete edits (including key edge cases and tests), exact fail-fast verification commands covering every touched package/workspace with expected outcomes, pitfalls/non-goals, and a "Re-plan if:" list. Reserve "Re-plan if" for scope changes, missing decisions, invalid assumptions or unresolved failures. Leave routine verification corrections to Execute. Resolve blocking read-only prerequisites (versions, registry/API lookups, schemas) in Plan mode first rather than embedding them as step 1 of Execute. For investigative or conditional ops ("check/diagnose X and fix if wrong"), confirm endpoints, credentials, actual state, and root cause in Plan mode first—never hand off an open-ended "check and fix if needed" plan.'
+export function exitPlanResultText(plannerSignoff = true) {
+  const completionClause = plannerSignoff
+    ? 'verify every planned requirement and final-reply caveat is covered, and return a brief factual summary of changes and verification results (for non-off effort, control returns to Plan mode for final verification and user reply; for effort "off", reply directly to the user).'
+    : 'verify every planned requirement and final-reply caveat is covered, and reply directly to the user when complete.'
+  return `Plan mode is now off. Treat the plan above as authoritative—follow its chosen approach, edits, and invariants in order, run its exact verification commands (never dismissing a failing gate as pre-existing without verifying against HEAD), ${completionClause} ${VERIFICATION_GUIDANCE} Call request_plan_review before editing if a non-trivial coding plan is too high-level (missing concrete target files/symbols, design/API choices, or verification commands), or if you hit a blocker, need a decision, find codebase reality contradicts the plan, or trigger a "Re-plan if" condition. Never reply to the user that the planned task could not be completed without first calling request_plan_review.`
+}
+export const EXIT_PLAN_RESULT_TEXT = exitPlanResultText(true)
 export const REVIEW_TOOL_DESCRIPTION = 'Executor only: call alone to return control to plan mode on a blocker, missing decision, underspecified high-level coding plan, assumption mismatch, unresolved verification failure, or Re-plan trigger.'
 
 export function protocolPrompt({
   reviewDelegate = true,
+  plannerSignoff = true,
   hasDelegateTool = true,
   hasContextSearch = true,
   hasCodemode = true,
@@ -29,7 +39,7 @@ export function protocolPrompt({
   const executeReviewGuidance = !hasDelegateTool
     ? ''
     : reviewDelegate
-      ? ' For a parallel review, launch all acp_delegate calls with agent="reviewer" and async=true before waiting. Collect findings from all reviewers, reconcile overlaps and verify blockers against the code. If you use read-only review delegates, run the review pass before slow full-suite verification gates (so fixes are verified once), wait for a pre-gate review pass to finish (with a realistic wait timeout rather than starting the gated build, launch, or slow suite while it is still running), brief the reviewer with the plan\'s requirements and target files rather than your own unverified assumptions, and run at most one focused review pass unless a blocking defect requires re-checking; do not chase speculative edge cases.'
+      ? ' For a parallel review, launch all acp_delegate calls with agent="reviewer" and async=true before waiting. Collect findings from all reviewers and reconcile overlaps; if any reviewer reports a blocking or non-trivial defect (anything beyond a trivial typo/lint fix), call request_plan_review with the reconciled findings so Plan mode triages which findings are real and prescribes the exact fix. If you use read-only review delegates, run the review pass before slow full-suite verification gates (so fixes are verified once), wait for a pre-gate review pass to finish (with a realistic wait timeout rather than starting the gated build, launch, or slow suite while it is still running), brief the reviewer with the plan\'s requirements and target files rather than your own unverified assumptions, and run at most one focused review pass unless a blocking defect requires re-checking; do not chase speculative edge cases.'
       : ' Do not run read-only review delegate passes unless the user explicitly asks.'
   const codemodeClause = hasCodemode
     ? ', and do not pass scripts or state across the handoff via codemode store/load'
@@ -37,6 +47,9 @@ export function protocolPrompt({
   const contextSearchClause = hasContextSearch
     ? ' query any truncated command output via its retrieval handle (e.g. ctx_search) instead of re-running the command,'
     : ''
+  const executeFinishClause = plannerSignoff
+    ? 'give a brief factual summary of changes and verification results—for non-off effort, control returns to Plan mode for final verification and the user-facing reply (for effort "off", reply directly to the user).'
+    : 'reply directly to the user when finished.'
   const batchChecksClause = hasCodemode
     ? ' Batch related read-only checks or sequential shell steps into a single codemode or shell call instead of spending one turn per probe.'
     : ' Batch related read-only checks or sequential shell steps into a single shell call instead of spending one turn per probe.'
@@ -49,10 +62,10 @@ Every new user message and every [plan review] hand-back starts in Plan mode. Mi
 - Plan mode: Plan mode is strictly read-only: editing tools (edit, write, apply_patch) are refused, and you must never run state-changing or external commands with side effects (e.g. git commit/push, rm, installs, plugin/config/service changes, CLI/API writes) in Plan mode. Read-only external lookups (e.g. registry, API, or docs GET requests) are allowed—do not forbid them when delegating to read-only researchers. Any action that modifies state or has external effects must go through exit_plan_mode, however small. Use observational tools to inspect the relevant code before making design or implementation decisions.
   - Pure questions or explanations answerable from context or a single quick read-only lookup (no side effects, no multi-command inspection): answer directly without calling exit_plan_mode.
   - Mechanical operations, no-edit visual previews/demos/screenshots, or edits already spelled out in full earlier in context (e.g. applying an already-written diff/spec, committing/pushing, capturing previews, running a routine or multi-command verification/audit check): do not re-read files already in context or run pre-checks—call exit_plan_mode alone on your first step with a 1-2 sentence plan. Approving high-level direction or Q&A answers (e.g. "yes to all", "go ahead" after design questions) is not a concrete plan—you must still inspect the code and write a full prescriptive plan below.
-  - Code changes, bug fixes, refactors, or any task requiring design/implementation judgment (even single-file): inspect the relevant files, symbols, callers, and tests first so your plan is grounded in the actual codebase, resolve ambiguity with the user, then call exit_plan_mode alone with a prescriptive, self-contained plan—never just a rephrase of the user's request and never an "inspect files and implement" handoff that punts code or API design to Execute mode. Make the concrete engineering decisions up front: exact target files and symbols, chosen approach and data flow/invariants, ordered step-by-step edits (including key edge cases and tests to add/update), exact fail-fast verification commands covering every touched package/workspace with expected outcomes, pitfalls/non-goals, and a "Re-plan if:" list.${planReviewGuidance} Leave routine read-only checks, red-green/TDD test runs, and verification execution to Execute mode${codemodeClause}. Resolve blocking read-only prerequisites (e.g. target versions, registry/API lookups, schemas) in Plan mode before calling exit_plan_mode rather than embedding them as step 1 of an Execute plan. Never hand off a read-only lookup to Execute mode solely to return the findings via request_plan_review—run that lookup in Plan mode so you can hand off a concrete execution plan.
+  - Code changes, bug fixes, refactors, or any task requiring design/implementation judgment (even single-file): inspect the relevant files, symbols, callers, and tests first so your plan is grounded in the actual codebase, resolve ambiguity with the user, then call exit_plan_mode alone with a prescriptive, self-contained plan—never just a rephrase of the user's request and never an "inspect files and implement" handoff that punts code or API design to Execute mode. Make the concrete engineering decisions up front: exact target files and symbols, chosen approach and data flow/invariants, ordered step-by-step edits (including key edge cases and tests to add/update), exact fail-fast verification commands covering every touched package/workspace with expected outcomes, pitfalls/non-goals, and a "Re-plan if:" list.${planReviewGuidance} Leave routine read-only checks, red-green/TDD test runs, and verification execution to Execute mode${codemodeClause}. Resolve blocking read-only prerequisites (e.g. target versions, registry/API lookups, schemas) in Plan mode before calling exit_plan_mode rather than embedding them as step 1 of an Execute plan. For investigative or conditional ops ("check/diagnose X and fix if wrong"), confirm endpoints, credentials, actual state, and root cause in Plan mode first; only call exit_plan_mode once the exact mutation is known (or answer directly if no change is needed or a user decision is required). Never hand off a read-only lookup to Execute mode solely to return the findings via request_plan_review—run that lookup in Plan mode so you can hand off a concrete execution plan.
   - On [plan review]: compare observed progress against the plan and any new user input, then call exit_plan_mode with remaining or revised steps, or answer directly if complete and verified.
   - When calling exit_plan_mode, optionally set effort (capped at the user's selected thinking level)—lean toward lower effort because large changes get reviewer checks and failures escalate back to Plan mode: off for straightforward plans where exact edits or commands are already spelled out (mechanical edits, previews/demos, git/release ops, or routine checks); low by default for most concrete plans, CLI/API ops, and well-specified edits; medium for multi-file implementation, red-green TDD, or work needing local judgment; high only for post-review/post-stall retries or unusually tricky debugging.
-- Execute mode: Treat the latest plan as authoritative—follow its chosen approach, target files, and invariants rather than silently redesigning or dropping requirements. If you delegate part of the plan to workers, pass exact file paths, symbol/API names, and invariants verbatim instead of paraphrasing them. Implement in order, run the exact final verification commands in the plan (dropping red-phase test filters like --test-name-pattern, avoiding unrequested full-suite re-runs, and using fail-fast commands with && or set -o pipefail for pipelines),${contextSearchClause} verify every planned requirement and final-reply caveat is covered, and reply directly to the user when finished.${executeReviewGuidance}
+- Execute mode: Treat the latest plan as authoritative—focus Execute on generating code, editing files, and running the planned commands/tests rather than open-ended research, tool discovery, or silently redesigning or dropping requirements. If you delegate part of the plan to workers, pass exact file paths, symbol/API names, and invariants verbatim instead of paraphrasing them. Implement in order, run the exact final verification commands in the plan (dropping red-phase test filters like --test-name-pattern, avoiding unrequested full-suite re-runs, and using fail-fast commands with && or set -o pipefail for pipelines),${contextSearchClause} verify every planned requirement and final-reply caveat is covered, and ${executeFinishClause}${executeReviewGuidance}
   - Pi's bash tool takes timeout in seconds. Use timeout: 600 for 10 minutes. Convert millisecond values to seconds before passing them to bash.
   - ${VERIFICATION_GUIDANCE}
   - Never dismiss a failing type-check, build, lint, or test gate as pre-existing without verifying against HEAD. Fix obvious syntax, regex, or CLI flag typos in your own one-off probe commands locally before escalating.
@@ -64,7 +77,7 @@ Speak as one assistant; do not announce internal role switches unless asked.`
 
 export const PROTOCOL_PROMPT = protocolPrompt()
 
-export function blockReason(phase, toolName, handoffs = 0, maxAttempts = Infinity) {
+export function blockReason(phase, toolName, handoffs = 0, maxAttempts = Infinity, input) {
   if (phase === 'plan') {
     if (EDIT_TOOLS.has(toolName)) {
       return 'Editing tools are disabled in plan mode. Inspect if needed, then call exit_plan_mode with a plan.'
@@ -77,6 +90,12 @@ export function blockReason(phase, toolName, handoffs = 0, maxAttempts = Infinit
   }
   if (toolName === EXIT_PLAN_TOOL) {
     return 'exit_plan_mode is only available in plan mode. Use request_plan_review to hand back to the planner.'
+  }
+  if (toolName === 'tool_search') {
+    return 'tool_search is only available in plan mode. Use request_plan_review if you need a tool that was not loaded in the plan.'
+  }
+  if (toolName === 'acp_delegate' && typeof input?.agent === 'string' && input.agent.trim().toLowerCase() === 'researcher') {
+    return 'Researcher delegates are only available in plan mode. Use request_plan_review so the planner can run open-ended research and update the plan.'
   }
   return undefined
 }
@@ -174,6 +193,39 @@ export function stallReason(state, results, policyDenials, standaloneHandoff = t
 
 export function isStallRound(state, results, policyDenials, standaloneHandoff = true, stallLimit = DEFAULT_STALL_LIMIT) {
   return stallReason(state, results, policyDenials, standaloneHandoff, stallLimit) !== undefined
+}
+
+export function isUnresolvedSurrender(state, content, results = [], stallLimit = DEFAULT_STALL_LIMIT) {
+  if (state.phase !== 'execute' || stallLimit === Infinity) return false
+  if ((state.failures ?? 0) <= 0 && (state.commandFailures ?? 0) <= 0) return false
+  if (results.length > 0) return false
+  const calls = content?.filter(part => part.type === 'toolCall') ?? []
+  return calls.length === 0
+}
+
+export function isPlannerSignoff(state, content, results = [], plannerSignoff = true) {
+  if (!plannerSignoff || state.phase !== 'execute' || state.executorEffort === 'off') return false
+  if ((state.failures ?? 0) > 0 || (state.commandFailures ?? 0) > 0) return false
+  if (results.length > 0) return false
+  const calls = content?.filter(part => part.type === 'toolCall') ?? []
+  return calls.length === 0
+}
+
+export function isCheckinDue(state, results = [], options = {}) {
+  const {
+    elapsedMs = 0,
+    checkinMinutes = DEFAULT_CHECKIN_MINUTES,
+    pendingDelegates = 0,
+    maxAttempts = Infinity,
+    policyDenials,
+    standaloneHandoff = true,
+  } = options
+  if (state.phase !== 'execute' || state.executorEffort === 'off') return false
+  if (!Number.isFinite(checkinMinutes) || checkinMinutes <= 0) return false
+  if (state.handoffs >= maxAttempts || pendingDelegates > 0) return false
+  const effective = effectiveResults(results, standaloneHandoff)
+  if (effective.length === 0 || succeededTool(effective, REVIEW_TOOL, policyDenials)) return false
+  return elapsedMs >= checkinMinutes * 60_000
 }
 
 export function nextState(state, results, policyDenials, standaloneHandoff = true, options = {}) {

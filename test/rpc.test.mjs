@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
-import { EXIT_PLAN_PLAN_DESCRIPTION, EXIT_PLAN_RESULT_TEXT, REVIEW_TOOL_DESCRIPTION } from '../router.js'
+import { EXIT_PLAN_PLAN_DESCRIPTION, EXIT_PLAN_RESULT_TEXT, REVIEW_TOOL_DESCRIPTION, exitPlanResultText } from '../router.js'
 
 const testHomes = new Set()
 const temporaryHome = prefix => {
@@ -48,6 +48,8 @@ function session(t, script = [], options = {}) {
       ...(options.maxAttempts === undefined ? {} : { PI_ORCHESTRATOR_MAX_ATTEMPTS: String(options.maxAttempts) }),
       ...(options.stallLimit === undefined ? {} : { PI_ORCHESTRATOR_STALL_LIMIT: String(options.stallLimit) }),
       ...(options.reviewDelegate === undefined ? {} : { PI_ORCHESTRATOR_REVIEW_DELEGATE: String(options.reviewDelegate) }),
+      ...(options.plannerSignoff === undefined ? {} : { PI_ORCHESTRATOR_PLANNER_SIGNOFF: String(options.plannerSignoff) }),
+      ...(options.checkinMinutes === undefined ? {} : { PI_ORCHESTRATOR_CHECKIN_MINUTES: String(options.checkinMinutes) }),
     },
   })
   const childFinished = new Promise(resolveFinished => {
@@ -157,7 +159,7 @@ test('orchestrated bash converts millisecond-shaped timeouts before direct and n
   const rpc = session(t, [
     bash(10000), exitPlan, bash(600000), nested, bash(600000), bash(2400), bash(86400), bash(undefined), null,
     bash(600000), null,
-  ], { home, beforeExtensions: [probe], notify: message => notices.push(message) })
+  ], { home, beforeExtensions: [probe], notify: message => notices.push(message), plannerSignoff: 'off' })
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   const results = (await rpc('prompt', { message: 'Check the timeout units' })).filter(m => m.role === 'toolResult')
   assert.deepEqual(results.filter(r => r.toolName === 'bash').map(r => r.content[0].text),
@@ -202,7 +204,7 @@ test('plan mode blocks edits unconditionally even on natural prompts without key
   const pipedBash = { name: 'bash', args: { command: 'printf "hi\\n" | wc -l' } }
   const ctxCheck = { name: 'ctx_execute', args: { code: 'pwd' } }
   const executorWrite = { name: 'write', args: { path: 'out.txt', content: 'executor wrote' } }
-  const rpc = session(t, [blockedWrite, blockedCodemodeWrite, pipedBash, ctxCheck, exitPlan, executorWrite, { answer: 'Done.' }], { home })
+  const rpc = session(t, [blockedWrite, blockedCodemodeWrite, pipedBash, ctxCheck, exitPlan, executorWrite, { answer: 'Done.' }], { home, plannerSignoff: 'off' })
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   const messages = await rpc('prompt', { message: "Let's do the first 3 steps" })
 
@@ -220,7 +222,7 @@ test('plan mode blocks edits unconditionally even on natural prompts without key
   assert.equal(results.find(m => m.toolName === 'ctx_execute').isError, false)
   const exitPlanResult = results.find(m => m.toolName === 'exit_plan_mode')
   assert.equal(exitPlanResult.isError, false)
-  assert.equal(exitPlanResult.content[0].text, EXIT_PLAN_RESULT_TEXT)
+  assert.equal(exitPlanResult.content[0].text, exitPlanResultText(false))
   assert.equal(results.at(-1).toolName, 'write')
   assert.equal(results.at(-1).isError, false)
   assert.equal(readFileSync(join(home, 'out.txt'), 'utf8'), 'executor wrote')
@@ -249,7 +251,7 @@ test('multi-turn clarification followed by natural approval still gates planner 
     exitPlan,
     executorWrite,
     { answer: 'Implemented.' },
-  ])
+  ], { plannerSignoff: 'off' })
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   await rpc('prompt', { message: 'Add CSV export to the orders page.' })
   const messages = await rpc('prompt', { message: 'Go ahead' })
@@ -259,7 +261,7 @@ test('multi-turn clarification followed by natural approval still gates planner 
 })
 
 test('executor hand-back via request_plan_review returns to planner and can resume or conclude', async t => {
-  const rpc = session(t, [exitPlan, reviewPlan, exitPlan, { answer: 'Completed after replan.' }])
+  const rpc = session(t, [exitPlan, reviewPlan, exitPlan, { answer: 'Completed after replan.' }], { plannerSignoff: 'off' })
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   const messages = await rpc('prompt', { message: 'Refactor module' })
   const replies = messages.filter(m => m.role === 'assistant')
@@ -275,7 +277,7 @@ test('executor hand-back via request_plan_review returns to planner and can resu
 })
 
 test('executor is blocked from calling exit_plan_mode and policy denial does not trigger stall', async t => {
-  const rpc = session(t, [exitPlan, exitPlan, exitPlan, { answer: 'Recovered.' }])
+  const rpc = session(t, [exitPlan, exitPlan, exitPlan, { answer: 'Recovered.' }], { plannerSignoff: 'off' })
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   const messages = await rpc('prompt', { message: 'Do work' })
   const handoffs = messages.filter(m => m.toolName === 'exit_plan_mode')
@@ -326,7 +328,7 @@ test('mid-request pair switch preserves execute phase and system prompt/tools st
     { ...check, switchTo: 'astra-sol' },
     { name: 'write', args: { path: 'done.txt', content: 'ok' } },
     null,
-  ])
+  ], { plannerSignoff: 'off' })
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   const messages = await rpc('prompt', { message: 'Edit done.txt' })
   const payloads = assistantPayloads(messages)
@@ -361,7 +363,7 @@ test('mid-request pair switch preserves execute phase and system prompt/tools st
 test('branch-authoritative phase governs continuations after switching pairs and navigating', async t => {
   const home = temporaryHome('orchestrator-branch-phase-')
   const write = { name: 'write', args: { path: 'continued.txt', content: 'execute phase' } }
-  const rpc = session(t, [{ answer: 'Plan complete.' }, exitPlan, { answer: 'Execution complete.' }, write, null], { home })
+  const rpc = session(t, [{ answer: 'Plan complete.' }, exitPlan, { answer: 'Execution complete.' }, write, null], { home, plannerSignoff: 'off' })
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   await rpc('prompt', { message: 'First task' })
   await rpc('set_model', { provider: 'orchestrator', modelId: 'sol-luna' })
@@ -396,7 +398,7 @@ test('branch-authoritative phase governs continuations after switching pairs and
 test('branch-authoritative plan state overrides a stale executor state from another pair', async t => {
   const home = temporaryHome('orchestrator-branch-plan-')
   const write = { name: 'write', args: { path: 'blocked.txt', content: 'must stay blocked' } }
-  const rpc = session(t, [exitPlan, null, null, write, null], { home })
+  const rpc = session(t, [exitPlan, null, null, write, null], { home, plannerSignoff: 'off' })
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   await rpc('prompt', { message: 'Complete one task' })
   await rpc('set_model', { provider: 'orchestrator', modelId: 'sol-luna' })
@@ -435,7 +437,7 @@ test('tree navigation restores phase from the target branch', async t => {
     null,
     { name: 'write', args: { path: 'branch.txt', content: 'blocked on plan branch' } },
     null,
-  ])
+  ], { plannerSignoff: 'off' })
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   await rpc('prompt', { message: 'First task' })
   const { entries } = await rpc('get_entries')
@@ -456,7 +458,7 @@ test('tree navigation restores phase from the target branch', async t => {
 })
 
 test('built-in pairs, astra-astra effort presets, and /orchestrator-refresh work', async t => {
-  const rpc = session(t, [exitPlan, null, exitPlan, null, exitPlan, null])
+  const rpc = session(t, [exitPlan, null, exitPlan, null, exitPlan, null], { plannerSignoff: 'off' })
   const { models } = await rpc('get_available_models')
   const ids = models.filter(m => m.provider === 'orchestrator').map(m => m.id).sort()
   assert.deepEqual(ids, ['astra-astra', 'astra-luna', 'astra-sol', 'sol-luna'])
@@ -484,7 +486,7 @@ test('built-in pairs, astra-astra effort presets, and /orchestrator-refresh work
   }
 
   for (const [level, plannerEffort] of [['low', 'high'], ['medium', 'xhigh'], ['high', 'max']]) {
-    const astraRpc = session(t, [exitPlan, null])
+    const astraRpc = session(t, [exitPlan, null], { plannerSignoff: 'off' })
     await astraRpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
     await astraRpc('set_thinking_level', { level })
     const payloads = assistantPayloads(await astraRpc('prompt', { message: 'Task' }))
@@ -584,7 +586,7 @@ test('custom pairs create, persist, repair, and reject invalid/duplicate names',
   const pair = (await rpc('get_available_models')).models.find(m => m.provider === 'orchestrator' && m.id === 'my-team')
   assert.equal(pair?.name, 'My Team (gpt-6.3-astra → gpt-6-luna)')
 
-  const again = session(t, [exitPlan, null], { home, extra: true })
+  const again = session(t, [exitPlan, null], { home, extra: true, plannerSignoff: 'off' })
   await again('set_model', { provider: 'orchestrator', modelId: 'my-team' })
   const msgs = await again('prompt', { message: 'Task' })
   assert.deepEqual(msgs.filter(m => m.role === 'assistant').map(m => m.provider + '/' + m.model), [customPlanner, customExecutor])
@@ -605,7 +607,7 @@ test('custom pairs create, persist, repair, and reject invalid/duplicate names',
   await repair('prompt', { message: '/orchestrator-pairs' })
   const savedPair = JSON.parse(readFileSync(join(home, 'agent', 'orchestrator-pairs', 'my-team.json'), 'utf8'))
   assert.deepEqual(savedPair, { id: 'my-team', name: 'My Team', planner: customExecutor, executor: customExecutor })
-  const refreshed = session(t, [exitPlan, null], { home, extra: true })
+  const refreshed = session(t, [exitPlan, null], { home, extra: true, plannerSignoff: 'off' })
   await refreshed('set_model', { provider: 'orchestrator', modelId: 'my-team' })
   const refreshedMessages = await refreshed('prompt', { message: 'Task after repair' })
   assert.deepEqual(refreshedMessages.filter(m => m.role === 'assistant').map(m => m.provider + '/' + m.model), [customExecutor, customExecutor])
@@ -633,7 +635,7 @@ test('unavailable executor does not count a failed model handoff', async t => {
 
 test('stats report plan/execute phases and switching to direct model restores normal tools', async t => {
   const write = { name: 'write', args: { path: 'x.txt', content: 'ok' } }
-  const rpc = session(t, [check, exitPlan, write, null, write])
+  const rpc = session(t, [check, exitPlan, write, null, write], { plannerSignoff: 'off' })
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   await rpc('set_thinking_level', { level: 'medium' })
   await rpc('prompt', { message: 'Do x' })
@@ -711,7 +713,7 @@ test('openai-codex login exposes orchestrator-chatgpt pairs alongside LiteLLM wi
   const home = temporaryHome('orchestrator-codex-')
   const writeBlocked = { name: 'write', args: { path: 'codex.txt', content: 'no' } }
   const writeAllowed = { name: 'write', args: { path: 'codex.txt', content: 'ok' } }
-  const rpc = session(t, [writeBlocked, exitPlan, writeAllowed, null, exitPlan, null], { home, openaiCodex: true })
+  const rpc = session(t, [writeBlocked, exitPlan, writeAllowed, null, exitPlan, null], { home, openaiCodex: true, plannerSignoff: 'off' })
   const { models } = await rpc('get_available_models')
   assert.equal(models.some(m => m.provider === 'orchestrator' && m.id === 'astra-luna'), true)
   const codexPairs = Object.fromEntries(
@@ -749,7 +751,7 @@ test('openai-codex login exposes orchestrator-chatgpt pairs alongside LiteLLM wi
 })
 
 test('anthropic login and LiteLLM Claude models expose all 7 Anthropic presets and effort presets', async t => {
-  const rpc = session(t, [exitPlan, null, exitPlan, null, exitPlan, null], { anthropic: true, litellmClaude: true })
+  const rpc = session(t, [exitPlan, null, exitPlan, null, exitPlan, null], { anthropic: true, litellmClaude: true, plannerSignoff: 'off' })
   const { models } = await rpc('get_available_models')
   const anthropicPairs = Object.fromEntries(
     models.filter(m => m.provider === 'orchestrator-anthropic').map(m => [m.id, m.name]),
@@ -827,16 +829,16 @@ test('stall limits work via env var and /orchestrator-stall-limit command', asyn
   assert.deepEqual(envReplies.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna', 'astra'])
   assert.match(JSON.parse(envReplies.at(-1).content[0].text).user.at(-1), /2 consecutive executor tool rounds failed/)
 
-  const invalidEnvRpc = session(t, [exitPlan, failRead, failRead, { answer: 'Recovered.' }], { stallLimit: 'invalid' })
+  const invalidEnvRpc = session(t, [exitPlan, failRead, failRead, check, { answer: 'Recovered.' }], { stallLimit: 'invalid', plannerSignoff: 'off' })
   await invalidEnvRpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   const invalidEnvReplies = (await invalidEnvRpc('prompt', { message: 'Recover' })).filter(m => m.role === 'assistant')
-  assert.deepEqual(invalidEnvReplies.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna', 'luna'])
+  assert.deepEqual(invalidEnvReplies.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna', 'luna', 'luna'])
 
   const notices = []
   const cmdRpc = session(t, [
     exitPlan, failRead, failRead, null,
     exitPlan, failRead, failRead, failRead, { answer: 'Done.' },
-  ], { notify: msg => notices.push(msg) })
+  ], { notify: msg => notices.push(msg), plannerSignoff: 'off' })
   await cmdRpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   await cmdRpc('prompt', { message: '/orchestrator-stall-limit' })
   assert.match(notices.at(-1), /\b5\b/)
@@ -866,7 +868,7 @@ test('planner exit_plan_mode effort controls executor thinking level capped at s
     exitPlanWith('high'), null,
     exitPlanWith('low'), null,
     exitPlanWith('off'), null,
-  ])
+  ], { plannerSignoff: 'off' })
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   await rpc('set_thinking_level', { level: 'high' })
 
@@ -887,7 +889,7 @@ test('planner exit_plan_mode effort controls executor thinking level capped at s
   const p5 = assistantPayloads(await rpc('prompt', { message: 'Straightforward task disables thinking' }))
   assert.deepEqual(p5.map(p => p.effort), ['medium', undefined])
 
-  const astraHighRpc = session(t, [exitPlanWith('low'), null, exitPlanWith('off'), null])
+  const astraHighRpc = session(t, [exitPlanWith('low'), null, exitPlanWith('off'), null], { plannerSignoff: 'off' })
   await astraHighRpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
   await astraHighRpc('set_thinking_level', { level: 'high' })
   const sameHigh = assistantPayloads(await astraHighRpc('prompt', { message: 'Same model high -> low' }))
@@ -895,7 +897,7 @@ test('planner exit_plan_mode effort controls executor thinking level capped at s
   const sameOff = assistantPayloads(await astraHighRpc('prompt', { message: 'Same model high -> off' }))
   assert.deepEqual(sameOff.map(p => p.effort), ['max', undefined])
 
-  const astraMedRpc = session(t, [exitPlanWith('high'), null])
+  const astraMedRpc = session(t, [exitPlanWith('high'), null], { plannerSignoff: 'off' })
   await astraMedRpc('set_model', { provider: 'orchestrator', modelId: 'astra-astra' })
   await astraMedRpc('set_thinking_level', { level: 'medium' })
   const sameMed = assistantPayloads(await astraMedRpc('prompt', { message: 'Same model medium capped' }))
@@ -916,7 +918,7 @@ test('review delegate pass is default on, toggleable via env var and /orchestrat
   assert.match(invalidPayloads[0].system, /For large or multi-file changes, include a single read-only reviewer delegate pass/i)
 
   const notices = []
-  const cmdRpc = session(t, [exitPlan, null, exitPlan, null, exitPlan, null], { notify: msg => notices.push(msg), delegateTools: true })
+  const cmdRpc = session(t, [exitPlan, null, exitPlan, null, exitPlan, null], { notify: msg => notices.push(msg), delegateTools: true, plannerSignoff: 'off' })
   await cmdRpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   await cmdRpc('prompt', { message: '/orchestrator-review' })
   assert.match(notices.at(-1), /\bon\b/i)
@@ -958,9 +960,11 @@ test('settings persist in orchestrator.json across sessions and env vars take pr
   await first('prompt', { message: '/orchestrator-limit 3' })
   await first('prompt', { message: '/orchestrator-stall-limit 2' })
   await first('prompt', { message: '/orchestrator-review off' })
+  await first('prompt', { message: '/orchestrator-signoff off' })
+  await first('prompt', { message: '/orchestrator-checkin 5' })
 
   const saved = JSON.parse(readFileSync(join(home, 'agent', 'orchestrator.json'), 'utf8'))
-  assert.deepEqual(saved, { schemaVersion: 1, maxAttempts: 3, stallLimit: 2, reviewDelegate: false })
+  assert.deepEqual(saved, { schemaVersion: 1, maxAttempts: 3, stallLimit: 2, reviewDelegate: false, plannerSignoff: false, checkinMinutes: 5 })
 
   const secondNotices = []
   const second = session(t, [], { home, notify: msg => secondNotices.push(msg), delegateTools: true })
@@ -970,13 +974,21 @@ test('settings persist in orchestrator.json across sessions and env vars take pr
   assert.match(secondNotices.at(-1), /\b2\b/)
   await second('prompt', { message: '/orchestrator-review' })
   assert.match(secondNotices.at(-1), /\boff\b/i)
+  await second('prompt', { message: '/orchestrator-signoff' })
+  assert.match(secondNotices.at(-1), /\boff\b/i)
+  await second('prompt', { message: '/orchestrator-checkin' })
+  assert.match(secondNotices.at(-1), /\b5m\b/i)
 
   const envOverrideNotices = []
-  const envRpc = session(t, [], { home, stallLimit: 6, reviewDelegate: 'on', notify: msg => envOverrideNotices.push(msg), delegateTools: true })
+  const envRpc = session(t, [], { home, stallLimit: 6, reviewDelegate: 'on', plannerSignoff: 'on', checkinMinutes: 'off', notify: msg => envOverrideNotices.push(msg), delegateTools: true })
   await envRpc('prompt', { message: '/orchestrator-stall-limit' })
   assert.match(envOverrideNotices.at(-1), /\b6\b/)
   await envRpc('prompt', { message: '/orchestrator-review' })
   assert.match(envOverrideNotices.at(-1), /\bon\b/i)
+  await envRpc('prompt', { message: '/orchestrator-signoff' })
+  assert.match(envOverrideNotices.at(-1), /\bon\b/i)
+  await envRpc('prompt', { message: '/orchestrator-checkin' })
+  assert.match(envOverrideNotices.at(-1), /\boff\b/i)
 })
 
 test('edit-fail command thrash loop stalls even with intervening edit successes', async t => {
@@ -1015,7 +1027,7 @@ test('parallel codemode reviewers guard verification until the last reviewer fin
   const wait = runId => ({ name: 'codemode', args: { code: `await tools.acp_delegate_wait({ runId: '${runId}' })` } })
   const command = { name: 'codemode', args: { code: "await tools.bash({ command: 'printf inspected' })" } }
   const rpc = session(t, [
-    exitPlan, launch, wait('del_gameplay'), command, wait('del_operations'), command, null,
+    exitPlan, launch, wait('del_gameplay'), command, wait('del_operations'), command, null, null,
   ], { delegateTools: true, stallLimit: 1 })
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
   const messages = await rpc('prompt', { message: 'Review gameplay and operations' })
@@ -1025,13 +1037,13 @@ test('parallel codemode reviewers guard verification until the last reviewer fin
   const warning = scripts[2].content.map(c => c.text).join('\n')
   assert.match(warning, /del_operations/)
   assert.doesNotMatch(warning, /del_gameplay/)
-  assert.equal(messages.at(-1).model, 'chatgpt/gpt-6-luna')
+  assert.equal(messages.at(-1).model, 'chatgpt/gpt-6.10-astra')
 })
 
 test('pending-delegate block-once guard protects pre-gate reviewer and request_plan_review without stalling', async t => {
   const spawnReviewer = { name: 'acp_delegate', args: { agent: 'reviewer', task: 'Review diff', runId: 'del_rev_rpc' } }
   const waitReviewer = { name: 'acp_delegate_wait', args: { runId: 'del_rev_rpc', timeout: 180000, status: 'completed' } }
-  const spawnResearcher = { name: 'acp_delegate', args: { agent: 'researcher', task: 'Inspect', runId: 'del_res_rpc' } }
+  const spawnWorker = { name: 'acp_delegate', args: { agent: 'worker', task: 'Implement', runId: 'del_wrk_rpc' } }
   const buildCmd = { name: 'bash', args: { command: 'printf built' } }
 
   const rpc = session(t, [
@@ -1040,8 +1052,8 @@ test('pending-delegate block-once guard protects pre-gate reviewer and request_p
     buildCmd,       // blocked once by pending reviewer (policy denial, does NOT stall even at stallLimit=1)
     waitReviewer,   // clears pending reviewer
     buildCmd,       // succeeds now
-    spawnResearcher,
-    reviewPlan,     // blocked once by pending researcher
+    spawnWorker,
+    reviewPlan,     // blocked once by pending worker
     reviewPlan,     // second attempt passes through so hung delegate never deadlocks
     null,
   ], { delegateTools: true, stallLimit: 1 })
@@ -1075,6 +1087,7 @@ test('stats report cost, estimated savings, effort counts, and live status bar u
   const exitLow = { name: 'exit_plan_mode', args: { plan: 'Run check.', effort: 'low' } }
   const rpc = session(t, [exitLow, check, null, null], {
     modelCosts: true,
+    plannerSignoff: 'off',
     onStatus: s => statuses.push(s),
   })
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
@@ -1138,6 +1151,7 @@ test('custom pairs support rename and delete including when currently selected',
   const rpc = session(t, [exitPlan, null], {
     home,
     extra: true,
+    plannerSignoff: 'off',
     notify: msg => notices.push(msg),
     dialog(event) {
       if (event.options?.[0]?.includes('Alpha Team') || event.options?.[0]?.includes('Beta Team')) {
@@ -1303,4 +1317,135 @@ test('orchestrated acp_delegate_wait expands truncated output inline while direc
   const directMsgs = await rpc('prompt', { message: 'Direct check' })
   const directWait = directMsgs.find(m => m.role === 'toolResult' && m.toolName === 'acp_delegate_wait')
   assert.equal(directWait.content[0].text, truncatedText)
+})
+
+test('executor text reply after unresolved tool failure bounces back to plan mode instead of surrendering', async t => {
+  const failRead = { name: 'read', args: { path: 'missing.txt' } }
+  const failCmd = { name: 'bash', args: { command: 'exit 1' } }
+  const writeOk = { name: 'write', args: { path: 'fixed.txt', content: 'ok' } }
+
+  // 1. Executor fails twice (< stallLimit=5) then gives up with a text reply -> bounced to planner, which recovers cleanly and signs off
+  const rpc = session(t, [
+    exitPlan,
+    failRead,
+    failRead,
+    { answer: 'I could not find the file.' },
+    exitPlan,
+    check,
+    { answer: 'Completed after planner rescue.' },
+    { answer: 'Planner verified final reply.' },
+  ])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const replies = (await rpc('prompt', { message: 'Diagnose and fix' })).filter(m => m.role === 'assistant')
+  assert.deepEqual(replies.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna', 'luna', 'astra', 'luna', 'luna', 'astra'])
+  assert.match(JSON.parse(replies[4].content[0].text).user.at(-1), /unresolved tool failure/i)
+  const { last } = await rpc('prompt', { message: '/orchestrator-stats json' })
+  assert.equal(last.stallEscalations, 1)
+
+  // 2. Failing command followed by unverified edit and text reply (commandFailures > 0) also bounces back to planner
+  const unverifiedRpc = session(t, [
+    exitPlan,
+    failCmd,
+    writeOk,
+    { answer: 'Fixed without re-running command.' },
+    null,
+  ])
+  await unverifiedRpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const unverifiedReplies = (await unverifiedRpc('prompt', { message: 'Fix failing command' })).filter(m => m.role === 'assistant')
+  assert.deepEqual(unverifiedReplies.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna', 'luna', 'astra'])
+  assert.match(JSON.parse(unverifiedReplies.at(-1).content[0].text).user.at(-1), /unresolved tool failure/i)
+})
+
+test('planner sign-off returns non-off completions to planner, skips effort=off, and toggles via /orchestrator-signoff', async t => {
+  const exitOff = { name: 'exit_plan_mode', args: { plan: 'Delete backup.', effort: 'off' } }
+  const exitLow = { name: 'exit_plan_mode', args: { plan: 'Edit file and verify.', effort: 'low' } }
+  const notices = []
+  const rpc = session(t, [
+    // 1. Default sign-off ON: low handoff returns to Astra for final reply without counting as a stall
+    exitLow, check, { answer: 'Implemented and verified.' }, { answer: 'Planner verified final reply.' },
+    // 2. effort='off' skips sign-off even when sign-off is ON
+    exitOff, check, { answer: 'Deleted backup.' },
+    // 3. After /orchestrator-signoff off: low handoff finishes directly on Luna
+    exitLow, check, { answer: 'Direct executor reply.' },
+  ], { notify: msg => notices.push(msg) })
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+
+  const r1Msgs = await rpc('prompt', { message: 'Implement feature' })
+  const r1Exit = r1Msgs.find(m => m.role === 'toolResult' && m.toolName === 'exit_plan_mode')
+  assert.equal(r1Exit.content[0].text, EXIT_PLAN_RESULT_TEXT)
+  const r1 = r1Msgs.filter(m => m.role === 'assistant')
+  assert.deepEqual(r1.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna', 'astra'])
+  const { last } = await rpc('prompt', { message: '/orchestrator-stats json' })
+  assert.equal(last.stallEscalations, 0)
+
+  const r2 = (await rpc('prompt', { message: 'Delete backup' })).filter(m => m.role === 'assistant')
+  assert.deepEqual(r2.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna'])
+
+  await rpc('prompt', { message: '/orchestrator-signoff off' })
+  assert.match(notices.at(-1), /\boff\b/i)
+  const r3 = (await rpc('prompt', { message: 'Implement with sign-off off' })).filter(m => m.role === 'assistant')
+  assert.deepEqual(r3.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna'])
+})
+
+test('execute mode blocks tool_search and researcher delegates while allowing them in plan mode and allowing reviewer/worker in execute', async t => {
+  const searchTools = { name: 'tool_search', args: { query: 'sonarr' } }
+  const spawnResearcher = { name: 'acp_delegate', args: { agent: 'researcher', task: 'Look up docs', runId: 'del_res_blk' } }
+  const spawnWorker = { name: 'acp_delegate', args: { agent: 'worker', task: 'Run task', runId: 'del_wrk_ok' } }
+  const waitWorker = { name: 'acp_delegate_wait', args: { runId: 'del_wrk_ok', status: 'completed' } }
+
+  const rpc = session(t, [
+    searchTools,      // allowed in plan mode
+    exitPlan,
+    searchTools,      // blocked in execute mode (policy denial -> does not stall)
+    spawnResearcher,  // blocked in execute mode (policy denial -> does not stall)
+    spawnWorker,      // allowed in execute mode
+    waitWorker,
+    { answer: 'Done.' },
+  ], { delegateTools: true, stallLimit: 1, plannerSignoff: 'off' })
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const msgs = await rpc('prompt', { message: 'Work with tool guards' })
+  const results = msgs.filter(m => m.role === 'toolResult')
+
+  const searchResults = results.filter(r => r.toolName === 'tool_search')
+  assert.equal(searchResults.length, 2)
+  assert.equal(searchResults[0].isError, false)
+  assert.equal(searchResults[1].isError, true)
+  assert.match(searchResults[1].content[0].text, /plan mode/i)
+
+  const delegateResults = results.filter(r => r.toolName === 'acp_delegate')
+  assert.equal(delegateResults.length, 2)
+  assert.equal(delegateResults[0].isError, true)
+  assert.match(delegateResults[0].content[0].text, /Researcher delegates are only available in plan mode/i)
+  assert.equal(delegateResults[1].isError, false)
+  assert.equal(msgs.at(-1).model, 'chatgpt/gpt-6-luna')
+})
+
+test('timed planner check-in interrupts long execute runs, skips effort=off, and toggles via /orchestrator-checkin', async t => {
+  const slowCheck = { name: 'bash', args: { command: 'sleep 0.25 && printf ticked' } }
+  const exitOff = { name: 'exit_plan_mode', args: { plan: 'Quick op.', effort: 'off' } }
+  const notices = []
+  // 0.003 min = 180ms so sleep 0.25 triggers one check-in while a quick check does not
+  const rpc = session(t, [
+    // 1. Timed check-in fires after slowCheck, returns to Astra (not counted as stall), Astra hands back, Luna completes, Astra signs off
+    exitPlan, slowCheck, exitPlan, check, { answer: 'Done.' }, { answer: 'Final reply.' },
+    // 2. effort='off' skips timed check-in even after 250ms
+    exitOff, slowCheck, { answer: 'Quick op done.' },
+    // 3. /orchestrator-checkin off disables check-in
+    exitPlan, slowCheck, { answer: 'Done without check-in.' }, { answer: 'Signed off.' },
+  ], { checkinMinutes: 0.003, notify: msg => notices.push(msg) })
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+
+  const r1 = (await rpc('prompt', { message: 'Long work' })).filter(m => m.role === 'assistant')
+  assert.deepEqual(r1.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'astra', 'luna', 'luna', 'astra'])
+  assert.match(JSON.parse(r1[2].content[0].text).user.at(-1), /Scheduled progress check-in/i)
+  const { last } = await rpc('prompt', { message: '/orchestrator-stats json' })
+  assert.equal(last.stallEscalations, 0)
+
+  const r2 = (await rpc('prompt', { message: 'Quick op' })).filter(m => m.role === 'assistant')
+  assert.deepEqual(r2.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna'])
+
+  await rpc('prompt', { message: '/orchestrator-checkin off' })
+  assert.match(notices.at(-1), /\boff\b/i)
+  const r3 = (await rpc('prompt', { message: 'No check-in' })).filter(m => m.role === 'assistant')
+  assert.deepEqual(r3.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna', 'astra'])
 })

@@ -30,6 +30,26 @@ export function parseBooleanToggle(value) {
   return undefined
 }
 
+export function parseCheckinMinutes(value) {
+  if (value === false || value === 0) return 0
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value > 0 ? value : undefined
+  }
+  if (typeof value !== 'string') return undefined
+  const normalized = value.trim().toLowerCase()
+  if (['off', 'none', 'false', '0'].includes(normalized)) return 0
+  const match = normalized.match(/^(\d+(?:\.\d+)?)m?$/)
+  if (!match) return undefined
+  const minutes = Number(match[1])
+  return Number.isFinite(minutes) && minutes > 0 ? minutes : undefined
+}
+
+export const formatCheckinMinutes = minutes => (!minutes || minutes <= 0 ? 'off' : `${minutes}m`)
+
+function serializeCheckinMinutes(value) {
+  return !value || value <= 0 ? 'off' : value
+}
+
 function serializeLimit(value) {
   return value === Infinity ? 'unlimited' : value
 }
@@ -66,6 +86,14 @@ export function loadConfig(agentDir) {
     const parsed = parseBooleanToggle(raw.reviewDelegate)
     if (parsed !== undefined) result.reviewDelegate = parsed
   }
+  if ('plannerSignoff' in raw) {
+    const parsed = parseBooleanToggle(raw.plannerSignoff)
+    if (parsed !== undefined) result.plannerSignoff = parsed
+  }
+  if ('checkinMinutes' in raw) {
+    const parsed = parseCheckinMinutes(raw.checkinMinutes)
+    if (parsed !== undefined) result.checkinMinutes = parsed
+  }
   return result
 }
 
@@ -76,6 +104,8 @@ export function saveConfig(agentDir, patch) {
   if ('maxAttempts' in patch) next.maxAttempts = serializeLimit(patch.maxAttempts)
   if ('stallLimit' in patch) next.stallLimit = serializeLimit(patch.stallLimit)
   if ('reviewDelegate' in patch) next.reviewDelegate = Boolean(patch.reviewDelegate)
+  if ('plannerSignoff' in patch) next.plannerSignoff = Boolean(patch.plannerSignoff)
+  if ('checkinMinutes' in patch) next.checkinMinutes = serializeCheckinMinutes(patch.checkinMinutes)
 
   mkdirSync(agentDir, { recursive: true, mode: 0o700 })
   const temporary = path + '.' + randomUUID() + '.tmp'
@@ -122,6 +152,20 @@ export function resolveSettings({ persisted = {}, env = process.env, defaults })
       parseBooleanToggle,
       '"on" or "off"',
       persisted.reviewDelegate ?? defaults.reviewDelegate,
+    ),
+    plannerSignoff: readEnvSetting(
+      env,
+      'PI_ORCHESTRATOR_PLANNER_SIGNOFF',
+      parseBooleanToggle,
+      '"on" or "off"',
+      persisted.plannerSignoff ?? defaults.plannerSignoff,
+    ),
+    checkinMinutes: readEnvSetting(
+      env,
+      'PI_ORCHESTRATOR_CHECKIN_MINUTES',
+      parseCheckinMinutes,
+      'a positive number of minutes or "off"',
+      persisted.checkinMinutes ?? defaults.checkinMinutes,
     ),
   }
 }
