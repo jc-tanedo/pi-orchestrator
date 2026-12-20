@@ -330,9 +330,15 @@ test('isDelegateNotice and noticeOnly distinguish ACP delegate notifications fro
   assert.equal(noticeOnly([realUser, assistant]), false)
 })
 
-test('protocol prompt caps read-only review delegates to one focused pass', () => {
+test('one review pass assigns parallel specialists only when enabled and available', () => {
   assert.match(PROTOCOL_PROMPT, /at most one focused review pass/i)
   assert.match(PROTOCOL_PROMPT, /speculative edge cases/i)
+  assert.match(PROTOCOL_PROMPT, /large changes.*2-4.*parallel.*distinct/i)
+  assert.match(PROTOCOL_PROMPT, /gameplay.*multiplayer.*operational safety/i)
+  assert.match(PROTOCOL_PROMPT, /launch.*async.*before waiting.*all reviewers/i)
+  for (const options of [{ reviewDelegate: false }, { hasDelegateTool: false }]) {
+    assert.doesNotMatch(protocolPrompt(options), /parallel.*reviewer|all reviewers|operational safety/i)
+  }
 })
 
 test('protocol prompt and exit_plan_mode copy require grounded prescriptive plans and authoritative execution', () => {
@@ -382,6 +388,17 @@ test('protocol prompt enforces gate-failure verification, verbatim delegation, e
 
   assert.match(EXIT_PLAN_PLAN_DESCRIPTION, /no-edit previews\/demos/i)
   assert.match(EXIT_PLAN_RESULT_TEXT, /never dismissing a failing gate as pre-existing without verifying against HEAD/i)
+})
+
+test('routine verification fixes stay in Execute with one retry and escalation for unresolved gates', () => {
+  for (const instructions of [PROTOCOL_PROMPT.split('- Execute mode:')[1], EXIT_PLAN_RESULT_TEXT]) {
+    assert.match(instructions, /one local correction.*rerun the failed gate once/i)
+    assert.match(instructions, /preserve.*coverage.*assertions/i)
+    assert.match(instructions, /request_plan_review.*unclear.*retry fails/i)
+    assert.doesNotMatch(instructions, /a required verification gate fails unexpectedly/i)
+  }
+  assert.match(EXIT_PLAN_PLAN_DESCRIPTION, /reserve.*re-plan if.*scope.*decisions/i)
+  assert.match(REVIEW_TOOL_DESCRIPTION, /unresolved verification failure/i)
 })
 
 test('protocol prompt forbids silent surrender in execute mode and read-only bounce handoffs in plan mode', () => {

@@ -144,6 +144,7 @@ export default function orchestrator(pi) {
   const stats = createStats()
   const delegates = createDelegateTracker()
   const policyDenials = new Set()
+  const correctedTimeouts = new Set()
   let requestActive = false
   let modelSnapshot = new Map()
   const pairPlanners = new Map()
@@ -286,19 +287,28 @@ export default function orchestrator(pi) {
       stats.blocked()
       return { block: true, reason: 'Handoff tools must be the only tool call in an assistant response.' }
     }
-    if (!event.parentToolCallId) {
-      const delegateBlock = delegates.blockReason(state.phase, event.toolName)
-      if (delegateBlock) {
-        policyDenials.add(event.toolCallId)
-        stats.blocked()
-        return { block: true, reason: delegateBlock }
+    const delegateBlock = delegates.blockReason(state.phase, event.toolName)
+    if (delegateBlock) {
+      policyDenials.add(event.toolCallId)
+      stats.blocked()
+      return { block: true, reason: delegateBlock }
+    }
+    // Pi bash takes seconds, even inside codemode. Leave timeoutMs and delegate waits alone.
+    if (event.toolName === 'bash') {
+      const { timeout } = event.input
+      if (Number.isSafeInteger(timeout) && timeout >= 10000 && timeout % 1000 === 0) {
+        event.input.timeout = timeout / 1000
+        if (!correctedTimeouts.has(timeout)) {
+          correctedTimeouts.add(timeout)
+          ctx.ui.notify(`Orchestrator interpreted bash timeout ${timeout} as milliseconds and used ${event.input.timeout} seconds.`, 'warning')
+        }
       }
     }
   })
 
   pi.on('tool_result', (event, ctx) => {
-    if (!selected(ctx) || event.parentToolCallId) return
-    stats.result(isToolFailure(event, policyDenials))
+    if (!selected(ctx)) return
+    if (!event.parentToolCallId) stats.result(isToolFailure(event, policyDenials))
     delegates.onToolResult(event)
     updateStatus(ctx)
   })

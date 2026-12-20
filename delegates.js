@@ -12,7 +12,8 @@ function extractText(content) {
 }
 
 function isGatedByReviewer(toolName) {
-  return EDIT_TOOLS.has(toolName) || COMMAND_TOOLS.has(toolName) || toolName === 'codemode'
+  // Gate the actual nested actions so codemode can still collect reviewer results.
+  return EDIT_TOOLS.has(toolName) || COMMAND_TOOLS.has(toolName)
 }
 
 export function createDelegateTracker() {

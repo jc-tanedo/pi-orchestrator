@@ -141,6 +141,36 @@ function assistantPayloads(messages) {
   return messages.filter(m => m.role === 'assistant').map(m => JSON.parse(m.content[0].text))
 }
 
+test('orchestrated bash converts millisecond-shaped timeouts before direct and nested execution', async t => {
+  const home = temporaryHome('orchestrator-timeouts-')
+  const probe = join(home, 'bash.js')
+  writeFileSync(probe, `export default pi => pi.registerTool({
+    name: 'bash', label: 'bash', description: 'Report the effective timeout',
+    parameters: { type: 'object', properties: { command: { type: 'string' }, timeout: { type: 'number' } } },
+    async execute(_id, args) {
+      return { content: [{ type: 'text', text: String(args.timeout) }] }
+    },
+  })`)
+  const bash = timeout => ({ name: 'bash', args: { command: 'printf ok', timeout } })
+  const nested = { name: 'codemode', args: { code: "text(await tools.bash({ command: 'printf ok', timeout: 60000 }))" } }
+  const notices = []
+  const rpc = session(t, [
+    bash(10000), exitPlan, bash(600000), nested, bash(600000), bash(2400), bash(86400), bash(undefined), null,
+    bash(600000), null,
+  ], { home, beforeExtensions: [probe], notify: message => notices.push(message) })
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const results = (await rpc('prompt', { message: 'Check the timeout units' })).filter(m => m.role === 'toolResult')
+  assert.deepEqual(results.filter(r => r.toolName === 'bash').map(r => r.content[0].text),
+    ['10', '600', '600', '2400', '86400', 'undefined'])
+  assert.equal(notices.filter(message => message.includes('600000')).length, 1)
+  const nestedResult = results.find(r => r.toolName === 'codemode')
+  assert.equal(nestedResult.isError, false)
+  assert.match(nestedResult.content.map(c => c.text).join('\n'), /^60$/m)
+  await rpc('set_model', { provider: 'litellm', modelId: 'chatgpt/gpt-6-luna' })
+  const direct = await rpc('prompt', { message: 'Keep direct model defaults' })
+  assert.equal(direct.find(m => m.toolName === 'bash').content[0].text, '600000')
+})
+
 test('pure question stays on planner and does not invoke executor', async t => {
   const rpc = session(t, [null])
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
@@ -969,6 +999,27 @@ test('tool-aware static prompt omits delegate and ctx_search clauses when those 
   assert.equal(fullPayloads[0].system, fullPayloads[1].system)
   assert.match(fullPayloads[0].system, /reviewer delegate pass/i)
   assert.match(fullPayloads[0].system, /ctx_search/i)
+})
+
+test('parallel codemode reviewers guard verification until the last reviewer finishes', async t => {
+  const launch = { name: 'codemode', args: { code: `
+    await Promise.all(['gameplay', 'operations'].map(task =>
+      tools.acp_delegate({ agent: 'reviewer', async: true, task, runId: 'del_' + task })))
+  ` } }
+  const wait = runId => ({ name: 'codemode', args: { code: `await tools.acp_delegate_wait({ runId: '${runId}' })` } })
+  const command = { name: 'codemode', args: { code: "await tools.bash({ command: 'printf inspected' })" } }
+  const rpc = session(t, [
+    exitPlan, launch, wait('del_gameplay'), command, wait('del_operations'), command, null,
+  ], { delegateTools: true, stallLimit: 1 })
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const messages = await rpc('prompt', { message: 'Review gameplay and operations' })
+  const results = messages.filter(m => m.role === 'toolResult')
+  const scripts = results.filter(r => r.toolName === 'codemode')
+  assert.deepEqual(scripts.map(r => r.isError), [false, false, true, false, false])
+  const warning = scripts[2].content.map(c => c.text).join('\n')
+  assert.match(warning, /del_operations/)
+  assert.doesNotMatch(warning, /del_gameplay/)
+  assert.equal(messages.at(-1).model, 'chatgpt/gpt-6-luna')
 })
 
 test('pending-delegate block-once guard protects pre-gate reviewer and request_plan_review without stalling', async t => {
