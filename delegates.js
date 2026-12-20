@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import { COMMAND_TOOLS, EDIT_TOOLS, REVIEW_TOOL, isDelegateNotice } from './router.js'
+import { COMMAND_TOOLS, EDIT_TOOLS, EXIT_PLAN_TOOL, REVIEW_TOOL, isDelegateNotice } from './router.js'
 
 export const DEFAULT_DELEGATE_OUTPUT_CHARS = 6000
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled'])
@@ -10,6 +10,7 @@ const READ_HINT = '(use the `read` tool to open it if you need the details)'
 const INLINE_COMPLETE_HINT = '(complete output included inline below; no need to read the file)'
 const OUTPUT_MARKER = '\nOutput:\n~~~\n'
 const OUTPUT_CLOSE = '\n~~~'
+const NOTICE_RESULT_RE = /Full result: `([^\n`]+)`\n\(use the `read` tool to open it if you need the details\)(\n\nOutput:\n~~~\n([\s\S]*?)\n~~~)?/g
 
 function safeFence(body) {
   let maxRun = 0
@@ -73,6 +74,55 @@ export function expandDelegateOutput(event, { maxChars = DEFAULT_DELEGATE_OUTPUT
   return event.content.map((part, idx) => (idx === partIndex ? { ...part, text: nextText } : part))
 }
 
+function readCachedFile(filePath, readFile, cache) {
+  if (cache?.has(filePath)) return cache.get(filePath)
+  let body = null
+  try {
+    const raw = readFile(filePath).trimEnd()
+    if (raw) body = raw
+  } catch {}
+  cache?.set(filePath, body)
+  return body
+}
+
+function expandNoticeText(text, maxChars, readFile, cache) {
+  let changed = false
+  const next = text.replace(NOTICE_RESULT_RE, (fullMatch, filePath, existingBlock, existingBody) => {
+    const body = readCachedFile(filePath, readFile, cache)
+    if (!body) return fullMatch
+    if (existingBlock && body.length <= (existingBody?.length ?? 0)) return fullMatch
+    let replacement = body
+    let completeInline = true
+    if (body.length > maxChars) {
+      replacement = body.slice(0, Math.max(1, maxChars - 1)).trimEnd() + '…'
+      completeInline = false
+    }
+    changed = true
+    const hint = completeInline ? INLINE_COMPLETE_HINT : READ_HINT
+    const fence = safeFence(replacement)
+    return `Full result: \`${filePath}\`\n${hint}\n\nOutput:\n${fence}\n${replacement}\n${fence}`
+  })
+  return changed ? next : undefined
+}
+
+export function expandDelegateNoticeMessage(message, { maxChars = DEFAULT_DELEGATE_OUTPUT_CHARS, readFile = p => readFileSync(p, 'utf8'), cache } = {}) {
+  if (!message || !isDelegateNotice(message)) return undefined
+  if (typeof message.content === 'string') {
+    const nextText = expandNoticeText(message.content, maxChars, readFile, cache)
+    return nextText === undefined ? undefined : { ...message, content: nextText }
+  }
+  if (!Array.isArray(message.content)) return undefined
+  let changed = false
+  const nextContent = message.content.map(part => {
+    if (part?.type !== 'text' || typeof part.text !== 'string') return part
+    const nextText = expandNoticeText(part.text, maxChars, readFile, cache)
+    if (nextText === undefined) return part
+    changed = true
+    return { ...part, text: nextText }
+  })
+  return changed ? { ...message, content: nextContent } : undefined
+}
+
 function extractText(content) {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
@@ -86,6 +136,7 @@ function isGatedByReviewer(toolName) {
 
 export function createDelegateTracker() {
   const pending = new Map()
+  let warnedExitKey = null
   let warnedReviewKey = null
   let warnedGateKey = null
 
@@ -104,6 +155,7 @@ export function createDelegateTracker() {
     },
     reset() {
       pending.clear()
+      warnedExitKey = null
       warnedReviewKey = null
       warnedGateKey = null
     },
@@ -161,7 +213,16 @@ export function createDelegateTracker() {
       for (const match of text.matchAll(RUN_ID_RE)) pending.delete(match[1])
     },
     blockReason(phase, toolName) {
-      if (phase !== 'execute' || pending.size === 0) return undefined
+      if (pending.size === 0) return undefined
+      if (phase === 'plan') {
+        if (toolName !== EXIT_PLAN_TOOL) return undefined
+        const ids = [...pending.keys()].sort()
+        const key = ids.join(',')
+        if (key === warnedExitKey) return undefined
+        warnedExitKey = key
+        return `Pending background delegate(s) still running (${ids.join(', ')}). Wait for them with acp_delegate_wait or cancel with acp_delegate_cancel before calling ${EXIT_PLAN_TOOL}, or repeat ${EXIT_PLAN_TOOL} to hand off anyway.`
+      }
+      if (phase !== 'execute') return undefined
       if (toolName === REVIEW_TOOL) {
         const ids = [...pending.keys()].sort()
         const key = ids.join(',')

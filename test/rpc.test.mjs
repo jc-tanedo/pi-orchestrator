@@ -1438,6 +1438,7 @@ test('timed planner check-in interrupts long execute runs, skips effort=off, and
   const r1 = (await rpc('prompt', { message: 'Long work' })).filter(m => m.role === 'assistant')
   assert.deepEqual(r1.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'astra', 'luna', 'luna', 'astra'])
   assert.match(JSON.parse(r1[2].content[0].text).user.at(-1), /Scheduled progress check-in/i)
+  assert.match(JSON.parse(r1[2].content[0].text).user.at(-1), /terse delta handoff/i)
   const { last } = await rpc('prompt', { message: '/orchestrator-stats json' })
   assert.equal(last.stallEscalations, 0)
 
@@ -1448,4 +1449,46 @@ test('timed planner check-in interrupts long execute runs, skips effort=off, and
   assert.match(notices.at(-1), /\boff\b/i)
   const r3 = (await rpc('prompt', { message: 'No check-in' })).filter(m => m.role === 'assistant')
   assert.deepEqual(r3.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna', 'astra'])
+})
+
+test('plan mode blocks exit_plan_mode once while plan-launched delegates are pending and async notices expand inline', async t => {
+  const dir = temporaryHome('orchestrator-async-notice-')
+  const outFile = join(dir, 'del_plan_rev.out')
+  const fullBody = 'Reviewer findings:\n- No P1 issues\n' + 'R'.repeat(600)
+  writeFileSync(outFile, fullBody, 'utf8')
+  const asyncNotice = [
+    '[acp_delegate completed] **reviewer** (runId `del_plan_rev`, exit 0) No delegates are currently running. This is an automated system notification, NOT a user message.',
+    '',
+    'Task: Review diff',
+    '',
+    `Full result: \`${outFile}\``,
+    '(use the `read` tool to open it if you need the details)',
+    '',
+  ].join('\n')
+
+  const spawnReviewer = { name: 'acp_delegate', args: { agent: 'reviewer', task: 'Review diff', runId: 'del_plan_rev' } }
+  const waitReviewer = { name: 'acp_delegate_wait', args: { runId: 'del_plan_rev', status: 'completed' } }
+  const rpc = session(t, [
+    spawnReviewer,
+    exitPlan,         // blocked once while del_plan_rev is still pending in plan mode
+    waitReviewer,     // clears pending reviewer
+    exitPlan,         // succeeds now
+    { answer: 'Done.' },
+    { answer: 'Signed off.' },
+    null,             // receives asyncNotice expanded inline
+  ], { delegateTools: true })
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+
+  const msgs = await rpc('prompt', { message: 'Review before editing' })
+  const exitResults = msgs.filter(m => m.role === 'toolResult' && m.toolName === 'exit_plan_mode')
+  assert.equal(exitResults.length, 2)
+  assert.equal(exitResults[0].isError, true)
+  assert.match(exitResults[0].content[0].text, /del_plan_rev/)
+  assert.equal(exitResults[1].isError, false)
+
+  // Async delegate completion notice gets expanded inline in context for orchestrated models
+  const noticePayloads = assistantPayloads(await rpc('prompt', { message: asyncNotice }))
+  assert.equal(noticePayloads.length, 1)
+  assert.ok(noticePayloads[0].user.at(-1).includes(fullBody))
+  assert.match(noticePayloads[0].user.at(-1), /complete output included inline below/)
 })

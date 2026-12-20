@@ -622,6 +622,11 @@ test('isCheckinDue triggers only after elapsed execute time with no pending dele
 
   // Skipped when already returning via request_plan_review
   assert.equal(isCheckinDue(execState, [{ toolCallId: 'r1', toolName: REVIEW_TOOL, isError: false }], { elapsedMs: 600_000, checkinMinutes: 4 }), false)
+
+  // Prompt & exit_plan_mode allow terse delta handoffs on scheduled check-ins without restating unchanged sections
+  assert.match(PROTOCOL_PROMPT, /terse delta handoff.*without restating unchanged sections/i)
+  assert.match(PROTOCOL_PROMPT, /keep the same or lower effort unless a concrete blocker warrants raising it/i)
+  assert.match(EXIT_PLAN_PLAN_DESCRIPTION, /scheduled check-in.*terse delta handoff/i)
 })
 
 test('executor guidance gives the Pi bash timeout in seconds with a ten-minute example', () => {

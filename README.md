@@ -177,7 +177,7 @@ Slash-command changes to `/orchestrator-limit`, `/orchestrator-stall-limit`, `/o
   - **Cons:** Adds one planner turn at the end of non-`off` tasks. Toggle `/orchestrator-signoff off` when you want the executor to reply directly.
 
 - **Periodic planner check-in (`/orchestrator-checkin <minutes|off>` · `PI_ORCHESTRATOR_CHECKIN_MINUTES`, default `4m`):**
-  - *When enabled (default `4m`):* After `N` minutes of continuous Execute work on a non-`off` handoff (with no pending background delegates and handoff limit not reached), `turn_end` hands control briefly back to Plan mode via `orchestrator-plan-checkin` (not counted as a stall) so the planner posts a 1–2 sentence progress update, checks for drift, and hands back remaining steps.
+  - *When enabled (default `4m`):* After `N` minutes of continuous Execute work on a non-`off` handoff (with no pending background delegates and handoff limit not reached), `turn_end` hands control briefly back to Plan mode via `orchestrator-plan-checkin` (not counted as a stall) so the planner posts a 1–2 sentence progress update, checks for drift, and sends a terse delta handoff for remaining steps (without restating unchanged sections).
   - **Pros:** Keeps the planner's ~5-minute prompt cache warm (often cheaper than a cold >5m final sign-off miss) while giving visible progress updates and mid-run course correction on long tasks.
   - **Cons:** Adds one brief planner turn every `N` minutes during long execution runs; disable with `/orchestrator-checkin off`.
 

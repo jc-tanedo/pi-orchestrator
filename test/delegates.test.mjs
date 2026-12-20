@@ -1,7 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { DEFAULT_DELEGATE_OUTPUT_CHARS, createDelegateTracker, expandDelegateOutput } from '../delegates.js'
-import { REVIEW_TOOL } from '../router.js'
+import {
+  DEFAULT_DELEGATE_OUTPUT_CHARS,
+  createDelegateTracker,
+  expandDelegateNoticeMessage,
+  expandDelegateOutput,
+} from '../delegates.js'
+import { EXIT_PLAN_TOOL, REVIEW_TOOL, isDelegateNotice } from '../router.js'
 
 test('delegate tracker blocks request_plan_review once per unchanged pending set and clears on completion', () => {
   const tracker = createDelegateTracker()
@@ -261,4 +266,114 @@ test('expandDelegateOutput expands truncated delegate results inline from file o
     details: { status: 'completed', preview: full1200 },
     content: [{ type: 'text', text: baseText }],
   }), undefined)
+})
+
+test('delegate tracker blocks exit_plan_mode once in plan mode while delegates are still pending', () => {
+  const tracker = createDelegateTracker()
+  assert.equal(tracker.blockReason('plan', EXIT_PLAN_TOOL), undefined)
+
+  tracker.onToolResult({
+    toolName: 'acp_delegate',
+    isError: false,
+    input: { agent: 'reviewer' },
+    details: { kind: 'delegate', agent: 'reviewer', runId: 'del_plan_rev', status: 'running' },
+    content: [{ type: 'text', text: 'Delegated to **reviewer** (runId `del_plan_rev`).' }],
+  })
+
+  // Plan observational tools remain unblocked
+  assert.equal(tracker.blockReason('plan', 'read'), undefined)
+  assert.equal(tracker.blockReason('plan', 'bash'), undefined)
+
+  // First exit_plan_mode blocked once; repeating with unchanged pending set passes through
+  const reason = tracker.blockReason('plan', EXIT_PLAN_TOOL)
+  assert.match(reason, /del_plan_rev/)
+  assert.match(reason, /exit_plan_mode/)
+  assert.equal(tracker.blockReason('plan', EXIT_PLAN_TOOL), undefined)
+
+  // Adding another delegate forms a new pending set, blocking once again
+  tracker.onToolResult({
+    toolName: 'acp_delegate',
+    isError: false,
+    input: { agent: 'researcher' },
+    details: { kind: 'delegate', agent: 'researcher', runId: 'del_plan_res', status: 'running' },
+    content: [{ type: 'text', text: 'Delegated to **researcher** (runId `del_plan_res`).' }],
+  })
+  const reason2 = tracker.blockReason('plan', EXIT_PLAN_TOOL)
+  assert.match(reason2, /del_plan_res/)
+  assert.match(reason2, /del_plan_rev/)
+})
+
+test('expandDelegateNoticeMessage expands single and batched async delegate notices inline with stable caching', () => {
+  const singleText = [
+    '[acp_delegate completed] **researcher** (runId `del_async_1`, exit 0) No delegates are currently running. This is an automated system notification, NOT a user message.',
+    '',
+    'Task: Inspect board3d',
+    '',
+    'Full result: `/tmp/acp-delegate/del_async_1.out`',
+    '(use the `read` tool to open it if you need the details)',
+    '',
+  ].join('\n')
+  const files = new Map([
+    ['/tmp/acp-delegate/del_async_1.out', 'Findings:\n- Item 1\n- Item 2\n'],
+    ['/tmp/acp-delegate/del_async_2.out', 'X'.repeat(8000)],
+  ])
+  let reads = 0
+  const readFile = path => {
+    reads++
+    if (!files.has(path)) throw new Error('ENOENT')
+    return files.get(path)
+  }
+  const cache = new Map()
+
+  const userNotice = { role: 'user', content: [{ type: 'text', text: singleText }] }
+  const expanded = expandDelegateNoticeMessage(userNotice, { readFile, cache })
+  assert.ok(expanded)
+  assert.equal(isDelegateNotice(expanded), true)
+  assert.match(expanded.content[0].text, /complete output included inline below; no need to read the file/)
+  assert.doesNotMatch(expanded.content[0].text, /use the `read` tool/)
+  assert.match(expanded.content[0].text, /Output:\n~~~\nFindings:\n- Item 1\n- Item 2\n~~~/)
+  assert.equal(reads, 1)
+
+  // Subsequent context call reuses frozen cache (no disk re-read even if file disappears)
+  files.delete('/tmp/acp-delegate/del_async_1.out')
+  const expandedAgain = expandDelegateNoticeMessage(userNotice, { readFile, cache })
+  assert.deepEqual(expandedAgain, expanded)
+  assert.equal(reads, 1)
+
+  // Batched structured custom notice: expands both entries, capping oversized second entry while keeping read hint
+  const batchText = [
+    '[acp_delegate] 2 delegates finished (1 completed, 1 FAILED).',
+    '',
+    '[acp_delegate completed] **researcher** (runId `del_async_1`, exit 0)',
+    '',
+    'Task: First',
+    '',
+    'Full result: `/tmp/acp-delegate/del_async_1.out`',
+    '(use the `read` tool to open it if you need the details)',
+    '',
+    '[acp_delegate FAILED ⚠️] **worker** (runId `del_async_2`, exit 1)',
+    '',
+    'Task: Second',
+    '',
+    'Full result: `/tmp/acp-delegate/del_async_2.out`',
+    '(use the `read` tool to open it if you need the details)',
+    '',
+    'Output:',
+    '~~~',
+    'X'.repeat(499) + '…',
+    '~~~',
+    '',
+    'This is an automated system notification, NOT a user message.',
+  ].join('\n')
+  const customNotice = { role: 'custom', customType: 'billion-context:delegate-notification', content: batchText }
+  const expandedBatch = expandDelegateNoticeMessage(customNotice, { maxChars: 1000, readFile, cache })
+  assert.ok(expandedBatch)
+  assert.equal(isDelegateNotice(expandedBatch), true)
+  assert.match(expandedBatch.content, /Findings:\n- Item 1\n- Item 2/)
+  assert.ok(expandedBatch.content.includes('X'.repeat(999) + '…'))
+  assert.match(expandedBatch.content, /complete output included inline below/)
+  assert.match(expandedBatch.content, /use the `read` tool to open it if you need the details/)
+
+  // Non-notice user message is untouched
+  assert.equal(expandDelegateNoticeMessage({ role: 'user', content: 'Full result: `/tmp/acp-delegate/del_async_1.out`' }, { readFile, cache }), undefined)
 })

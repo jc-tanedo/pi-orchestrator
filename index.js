@@ -12,7 +12,7 @@ import {
   saveConfig,
 } from './config.js'
 import { directModels, registerCustomPairs } from './custom-pairs.js'
-import { createDelegateTracker, expandDelegateOutput } from './delegates.js'
+import { createDelegateTracker, expandDelegateNoticeMessage, expandDelegateOutput } from './delegates.js'
 import { applyPluginTuning, formatTuningSummary, planPluginTuning } from './plugin-settings.js'
 import {
   CHECKIN_CUSTOM_TYPE,
@@ -159,6 +159,7 @@ export default function orchestrator(pi) {
   const delegates = createDelegateTracker()
   const policyDenials = new Set()
   const correctedTimeouts = new Set()
+  const noticeCache = new Map()
   let requestActive = false
   let executeStartedAt = null
   let modelSnapshot = new Map()
@@ -325,6 +326,18 @@ export default function orchestrator(pi) {
     }
   })
 
+  pi.on('context', (event, ctx) => {
+    if (!selected(ctx) || !Array.isArray(event.messages)) return
+    let changed = false
+    const messages = event.messages.map(message => {
+      const expanded = expandDelegateNoticeMessage(message, { cache: noticeCache })
+      if (!expanded) return message
+      changed = true
+      return expanded
+    })
+    if (changed) return { messages }
+  })
+
   pi.on('tool_result', (event, ctx) => {
     if (!selected(ctx)) return
     if (!event.parentToolCallId) stats.result(isToolFailure(event, policyDenials))
@@ -422,7 +435,7 @@ export default function orchestrator(pi) {
           type: 'custom_message',
           customType: CHECKIN_CUSTOM_TYPE,
           display: false,
-          content: `[plan review]\nScheduled progress check-in (${label} elapsed in Execute mode). Briefly summarize progress so far for the user in 1-2 sentences, verify the executor is on track against the plan, and call exit_plan_mode with remaining steps (or answer directly if complete).`,
+          content: `[plan review]\nScheduled progress check-in (${label} elapsed in Execute mode). Briefly summarize progress so far for the user in 1-2 sentences, verify the executor is on track against the plan, and either answer directly if complete or call exit_plan_mode with a terse delta handoff (remaining steps and any course-corrections—do not restate unchanged sections already in context; keep the same or lower effort unless a concrete blocker warrants raising it).`,
         }],
         continue: true,
       }
