@@ -10,7 +10,7 @@ import {
   saveConfig,
 } from './config.js'
 import { directModels, registerCustomPairs } from './custom-pairs.js'
-import { createDelegateTracker } from './delegates.js'
+import { createDelegateTracker, expandDelegateOutput } from './delegates.js'
 import { applyPluginTuning, formatTuningSummary, planPluginTuning } from './plugin-settings.js'
 import {
   DEFAULT_STALL_LIMIT,
@@ -311,6 +311,8 @@ export default function orchestrator(pi) {
     if (!event.parentToolCallId) stats.result(isToolFailure(event, policyDenials))
     delegates.onToolResult(event)
     updateStatus(ctx)
+    const content = expandDelegateOutput(event)
+    if (content) return { content }
   })
 
   pi.on('turn_end', (event, ctx) => {

@@ -1,6 +1,6 @@
 {
   "name": "pi-orchestrator",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "private": true,
   "type": "module",
   "keywords": ["pi-package"],

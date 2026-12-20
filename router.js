@@ -37,9 +37,15 @@ export function protocolPrompt({
   const contextSearchClause = hasContextSearch
     ? ' query any truncated command output via its retrieval handle (e.g. ctx_search) instead of re-running the command,'
     : ''
+  const batchChecksClause = hasCodemode
+    ? ' Batch related read-only checks or sequential shell steps into a single codemode or shell call instead of spending one turn per probe.'
+    : ' Batch related read-only checks or sequential shell steps into a single shell call instead of spending one turn per probe.'
+  const delegateBatchClause = hasDelegateTool
+    ? ' Launch independent acp_delegate calls in a single turn rather than sequentially, and avoid re-reading a delegate output file when complete output is already included inline.'
+    : ''
   return `Two-phase orchestration: Plan mode runs on the planner model; Execute mode runs on the executor model.
 
-Every new user message and every [plan review] hand-back starts in Plan mode.
+Every new user message and every [plan review] hand-back starts in Plan mode. Minimize round-trips:${batchChecksClause}${delegateBatchClause}
 - Plan mode: Plan mode is strictly read-only: editing tools (edit, write, apply_patch) are refused, and you must never run state-changing or external commands with side effects (e.g. git commit/push, rm, installs, plugin/config/service changes, CLI/API writes) in Plan mode. Read-only external lookups (e.g. registry, API, or docs GET requests) are allowed—do not forbid them when delegating to read-only researchers. Any action that modifies state or has external effects must go through exit_plan_mode, however small. Use observational tools to inspect the relevant code before making design or implementation decisions.
   - Pure questions or explanations answerable from context or a single quick read-only lookup (no side effects, no multi-command inspection): answer directly without calling exit_plan_mode.
   - Mechanical operations, no-edit visual previews/demos/screenshots, or edits already spelled out in full earlier in context (e.g. applying an already-written diff/spec, committing/pushing, capturing previews, running a routine or multi-command verification/audit check): do not re-read files already in context or run pre-checks—call exit_plan_mode alone on your first step with a 1-2 sentence plan. Approving high-level direction or Q&A answers (e.g. "yes to all", "go ahead" after design questions) is not a concrete plan—you must still inspect the code and write a full prescriptive plan below.

@@ -538,11 +538,14 @@ test('protocolPrompt adapts statically to available delegate, codemode, and ctx_
   })
   assert.doesNotMatch(minimal, /reviewer delegate pass/i)
   assert.doesNotMatch(minimal, /Do not prescribe read-only review delegates/i)
-  assert.doesNotMatch(minimal, /codemode store\/load/i)
+  assert.doesNotMatch(minimal, /acp_delegate/i)
+  assert.doesNotMatch(minimal, /codemode/i)
   assert.doesNotMatch(minimal, /ctx_search/i)
+  assert.match(minimal, /Batch related read-only checks or sequential shell steps into a single shell call/i)
 
   const noDelegateOff = protocolPrompt({ reviewDelegate: false, hasDelegateTool: false })
   assert.doesNotMatch(noDelegateOff, /review delegates/i)
+  assert.doesNotMatch(noDelegateOff, /acp_delegate/i)
 
   const withAll = protocolPrompt({
     reviewDelegate: true,
@@ -551,6 +554,9 @@ test('protocolPrompt adapts statically to available delegate, codemode, and ctx_
     hasContextSearch: true,
   })
   assert.equal(withAll, PROTOCOL_PROMPT)
+  assert.match(withAll, /Batch related read-only checks or sequential shell steps into a single codemode or shell call/i)
+  assert.match(withAll, /Launch independent acp_delegate calls in a single turn/i)
+  assert.match(withAll, /avoid re-reading a delegate output file when complete output is already included inline/i)
 })
 
 test('stats human report omits redundant per-pair section for single-pair requests and includes it for multi-pair requests', () => {

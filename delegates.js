@@ -1,9 +1,77 @@
+import { readFileSync } from 'node:fs'
 import { COMMAND_TOOLS, EDIT_TOOLS, REVIEW_TOOL, isDelegateNotice } from './router.js'
 
+export const DEFAULT_DELEGATE_OUTPUT_CHARS = 6000
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled'])
 const PENDING_STATUSES = new Set(['running', 'queued'])
 const RUN_ID_RE = /\brunId `(del_[\w-]+)`/g
 const RECOVERY_RUN_RE = /Delegate \*\*[^*]+\*\* \(runId `(del_[\w-]+)`\) (?:completed|FAILED|cancelled)/g
+const READ_HINT = '(use the `read` tool to open it if you need the details)'
+const INLINE_COMPLETE_HINT = '(complete output included inline below; no need to read the file)'
+const OUTPUT_MARKER = '\nOutput:\n~~~\n'
+const OUTPUT_CLOSE = '\n~~~'
+
+function safeFence(body) {
+  let maxRun = 0
+  for (const match of body.matchAll(/~+/g)) {
+    if (match[0].length > maxRun) maxRun = match[0].length
+  }
+  return '~'.repeat(Math.max(3, maxRun + 1))
+}
+
+export function expandDelegateOutput(event, { maxChars = DEFAULT_DELEGATE_OUTPUT_CHARS, readFile = p => readFileSync(p, 'utf8') } = {}) {
+  if (!event || event.isError) return undefined
+  if (event.toolName !== 'acp_delegate_wait' && event.toolName !== 'acp_delegate') return undefined
+  if (!Array.isArray(event.content)) return undefined
+  const details = event.details ?? {}
+  if (details.status && !TERMINAL_STATUSES.has(details.status)) return undefined
+
+  const partIndex = event.content.findIndex(part => part?.type === 'text' && typeof part.text === 'string' && part.text.includes(OUTPUT_MARKER))
+  if (partIndex === -1) return undefined
+
+  const text = event.content[partIndex].text
+  const markerIndex = text.lastIndexOf(OUTPUT_MARKER)
+  const bodyStart = markerIndex + OUTPUT_MARKER.length
+  const closeIndex = text.lastIndexOf(OUTPUT_CLOSE)
+  if (closeIndex < bodyStart) return undefined
+
+  const currentBody = text.slice(bodyStart, closeIndex)
+  let fullBody
+  let isComplete = false
+  if (typeof details.file === 'string' && details.file) {
+    try {
+      const raw = readFile(details.file).trimEnd()
+      if (raw) {
+        fullBody = raw
+        isComplete = true
+      }
+    } catch {}
+  }
+  if (!fullBody && typeof details.preview === 'string') {
+    const trimmed = details.preview.trimEnd()
+    if (trimmed) {
+      fullBody = trimmed
+      isComplete = details.previewTruncated === false
+    }
+  }
+  if (!fullBody || fullBody.length <= currentBody.length) return undefined
+
+  let replacement = fullBody
+  let completeInline = isComplete
+  if (fullBody.length > maxChars) {
+    replacement = fullBody.slice(0, Math.max(1, maxChars - 1)).trimEnd() + '…'
+    completeInline = false
+  }
+
+  let prefix = text.slice(0, markerIndex)
+  if (completeInline && prefix.includes(READ_HINT)) {
+    prefix = prefix.replace(READ_HINT, INLINE_COMPLETE_HINT)
+  }
+  const suffix = text.slice(closeIndex + OUTPUT_CLOSE.length)
+  const fence = safeFence(replacement)
+  const nextText = `${prefix}\nOutput:\n${fence}\n${replacement}\n${fence}${suffix}`
+  return event.content.map((part, idx) => (idx === partIndex ? { ...part, text: nextText } : part))
+}
 
 function extractText(content) {
   if (typeof content === 'string') return content

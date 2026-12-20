@@ -1267,3 +1267,40 @@ test('virtual pairs expose the lower contextWindow and maxTokens of their backin
   assert.equal(providerModels['chatgpt/gpt-6.10-astra']?.context, 272000)
   assert.equal(providerModels['chatgpt/gpt-6.10-sol']?.context, 272000)
 })
+
+test('orchestrated acp_delegate_wait expands truncated output inline while direct models stay untouched', async t => {
+  const dir = temporaryHome('orchestrator-delegate-out-')
+  const outFile = join(dir, 'del_expand.out')
+  const fullBody = 'Full researcher findings:\n' + 'Z'.repeat(1200)
+  writeFileSync(outFile, fullBody, 'utf8')
+  const truncatedText = [
+    'Delegate **researcher** (runId `del_expand`) completed (exit 0)',
+    '',
+    'Task: Research feature',
+    '',
+    `Full result: \`${outFile}\``,
+    '(use the `read` tool to open it if you need the details)',
+    '',
+    'Output:',
+    '~~~',
+    fullBody.slice(0, 499) + '…',
+    '~~~',
+    '',
+  ].join('\n')
+  const waitCall = {
+    name: 'acp_delegate_wait',
+    args: { runId: 'del_expand', status: 'completed', file: outFile, preview: fullBody, previewTruncated: false, text: truncatedText },
+  }
+
+  const rpc = session(t, [waitCall, null, waitCall, null], { delegateTools: true })
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const orchestratedMsgs = await rpc('prompt', { message: 'Check delegate output' })
+  const orchestratedWait = orchestratedMsgs.find(m => m.role === 'toolResult' && m.toolName === 'acp_delegate_wait')
+  assert.ok(orchestratedWait.content[0].text.includes(fullBody))
+  assert.match(orchestratedWait.content[0].text, /complete output included inline below/)
+
+  await rpc('set_model', { provider: 'litellm', modelId: 'chatgpt/gpt-6.10-astra' })
+  const directMsgs = await rpc('prompt', { message: 'Direct check' })
+  const directWait = directMsgs.find(m => m.role === 'toolResult' && m.toolName === 'acp_delegate_wait')
+  assert.equal(directWait.content[0].text, truncatedText)
+})

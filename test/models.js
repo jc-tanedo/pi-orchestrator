@@ -70,12 +70,20 @@ export default function fakeModels(pi) {
             runId: { type: 'string' },
             timeout: { type: 'number' },
             status: { type: 'string' },
+            text: { type: 'string' },
+            file: { type: 'string' },
+            preview: { type: 'string' },
+            previewTruncated: { type: 'boolean' },
           },
         },
-        async execute(_id, { runId, status = 'completed' }) {
+        async execute(_id, { runId, status = 'completed', text, file, preview, previewTruncated }) {
+          const details = { kind: 'delegate', runId, status }
+          if (file !== undefined) details.file = file
+          if (preview !== undefined) details.preview = preview
+          if (previewTruncated !== undefined) details.previewTruncated = previewTruncated
           return {
-            content: [{ type: 'text', text: status === 'running' ? `Wait timed out — delegate \`${runId}\` is still running.` : `Delegate \`${runId}\` ${status}.` }],
-            details: { kind: 'delegate', runId, status },
+            content: [{ type: 'text', text: text ?? (status === 'running' ? `Wait timed out — delegate \`${runId}\` is still running.` : `Delegate \`${runId}\` ${status}.`) }],
+            details,
           }
         },
       })

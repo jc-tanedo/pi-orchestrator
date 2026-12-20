@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createDelegateTracker } from '../delegates.js'
+import { DEFAULT_DELEGATE_OUTPUT_CHARS, createDelegateTracker, expandDelegateOutput } from '../delegates.js'
 import { REVIEW_TOOL } from '../router.js'
 
 test('delegate tracker blocks request_plan_review once per unchanged pending set and clears on completion', () => {
@@ -166,4 +166,99 @@ test('delegate tracker clears pending runs on notifications, read suppression, s
   })
   tracker.reset()
   assert.equal(tracker.pendingCount(), 0)
+})
+
+test('expandDelegateOutput expands truncated delegate results inline from file or preview up to cap', () => {
+  assert.equal(DEFAULT_DELEGATE_OUTPUT_CHARS, 6000)
+  const truncated = 'A'.repeat(499) + '…'
+  const baseText = [
+    'Delegate **researcher** (runId `del_1`) completed (exit 0)',
+    '',
+    'Task: Lookup docs',
+    '',
+    'Full result: `/tmp/acp-delegate/del_1.out`',
+    '(use the `read` tool to open it if you need the details)',
+    '',
+    'Output:',
+    '~~~',
+    truncated,
+    '~~~',
+    '',
+  ].join('\n')
+
+  // Expands complete file output (<= cap) and marks complete inline
+  const full1200 = 'Full answer with details.\n' + 'B'.repeat(1200)
+  const expanded = expandDelegateOutput({
+    toolName: 'acp_delegate_wait',
+    isError: false,
+    details: { kind: 'delegate', runId: 'del_1', status: 'completed', file: '/tmp/acp-delegate/del_1.out', preview: full1200, previewTruncated: false },
+    content: [{ type: 'text', text: baseText }],
+  }, { readFile: () => full1200 })
+  assert.equal(expanded.length, 1)
+  assert.match(expanded[0].text, /complete output included inline below; no need to read the file/)
+  assert.doesNotMatch(expanded[0].text, /use the `read` tool/)
+  assert.ok(expanded[0].text.includes(full1200))
+
+  // Caps oversized file output and retains read hint
+  const huge = 'X'.repeat(9000)
+  const capped = expandDelegateOutput({
+    toolName: 'acp_delegate_wait',
+    isError: false,
+    details: { kind: 'delegate', runId: 'del_1', status: 'completed', file: '/tmp/acp-delegate/del_1.out' },
+    content: [{ type: 'text', text: baseText }],
+  }, { maxChars: 2000, readFile: () => huge })
+  assert.match(capped[0].text, /use the `read` tool to open it if you need the details/)
+  assert.ok(capped[0].text.includes('X'.repeat(1999) + '…'))
+
+  // Falls back to details.preview when file cannot be read
+  const previewBody = 'Preview body ' + 'P'.repeat(800)
+  const fromPreview = expandDelegateOutput({
+    toolName: 'acp_delegate',
+    isError: false,
+    details: { kind: 'delegate', runId: 'del_1', status: 'completed', file: '/nonexistent.out', preview: previewBody, previewTruncated: false },
+    content: [{ type: 'text', text: baseText }],
+  }, { readFile: () => { throw new Error('ENOENT') } })
+  assert.ok(fromPreview[0].text.includes(previewBody))
+  assert.match(fromPreview[0].text, /complete output included inline below/)
+
+  // Keeps read hint if preview itself was truncated
+  const partialPreview = expandDelegateOutput({
+    toolName: 'acp_delegate_wait',
+    isError: false,
+    details: { kind: 'delegate', runId: 'del_1', status: 'completed', preview: previewBody, previewTruncated: true },
+    content: [{ type: 'text', text: baseText }],
+  })
+  assert.ok(partialPreview[0].text.includes(previewBody))
+  assert.match(partialPreview[0].text, /use the `read` tool/)
+
+  // Uses longer fence when body contains ~~~
+  const fencedBody = 'Before\n~~~\ncode\n~~~\n' + 'C'.repeat(600)
+  const fenced = expandDelegateOutput({
+    toolName: 'acp_delegate_wait',
+    isError: false,
+    details: { kind: 'delegate', runId: 'del_1', status: 'completed', preview: fencedBody, previewTruncated: false },
+    content: [{ type: 'text', text: baseText }],
+  })
+  assert.match(fenced[0].text, /Output:\n~~~~\n/)
+  assert.ok(fenced[0].text.includes(fencedBody))
+
+  // No-op when already short, still running, error, or non-delegate tool
+  assert.equal(expandDelegateOutput({
+    toolName: 'acp_delegate_wait',
+    isError: false,
+    details: { kind: 'delegate', runId: 'del_1', status: 'completed', preview: 'short', previewTruncated: false },
+    content: [{ type: 'text', text: baseText.replace(truncated, 'short') }],
+  }), undefined)
+  assert.equal(expandDelegateOutput({
+    toolName: 'acp_delegate_wait',
+    isError: false,
+    details: { kind: 'delegate', runId: 'del_1', status: 'running', preview: full1200 },
+    content: [{ type: 'text', text: baseText }],
+  }), undefined)
+  assert.equal(expandDelegateOutput({
+    toolName: 'bash',
+    isError: false,
+    details: { status: 'completed', preview: full1200 },
+    content: [{ type: 'text', text: baseText }],
+  }), undefined)
 })
