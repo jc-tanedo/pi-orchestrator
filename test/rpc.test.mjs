@@ -1355,7 +1355,7 @@ test('planner sign-off returns clean completions to planner and toggles via /orc
   const notices = []
   const rpc = session(t, [
     // 1. Default sign-off ON: low handoff returns to Astra for final reply without counting as a stall
-    exitLow, check, { answer: 'Implemented and verified.' }, { answer: 'Planner verified final reply.' },
+    exitLow, check, { answer: 'Implemented and verified.' }, null,
     // 2. After /orchestrator-signoff off: low handoff finishes directly on Luna
     exitLow, check, { answer: 'Direct executor reply.' },
   ], { notify: msg => notices.push(msg) })
@@ -1366,6 +1366,7 @@ test('planner sign-off returns clean completions to planner and toggles via /orc
   assert.equal(r1Exit.content[0].text, EXIT_PLAN_RESULT_TEXT)
   const r1 = r1Msgs.filter(m => m.role === 'assistant')
   assert.deepEqual(r1.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'luna', 'astra'])
+  assert.match(JSON.parse(r1[3].content[0].text).user.at(-1), /Do not re-run verification commands whose passing output is already visible/i)
   const { last } = await rpc('prompt', { message: '/orchestrator-stats json' })
   assert.equal(last.stallEscalations, 0)
 

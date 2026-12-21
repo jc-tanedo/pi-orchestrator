@@ -407,7 +407,7 @@ export default function orchestrator(pi) {
           type: 'custom_message',
           customType: SIGNOFF_CUSTOM_TYPE,
           display: false,
-          content: '[plan review]\nExecutor finished the planned work. Verify the results and diff against the plan, then write the final reply to the user (or call exit_plan_mode if anything was missed).',
+          content: '[plan review]\nExecutor finished the planned work. Verify the results and diff against the plan, then write the final reply to the user (or call exit_plan_mode if anything was missed). Do not re-run verification commands whose passing output is already visible in the executor\'s tool results above unless something looks incomplete or inconsistent.',
         }],
         continue: true,
       }
