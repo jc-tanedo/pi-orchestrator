@@ -173,6 +173,27 @@ test('orchestrated bash converts millisecond-shaped timeouts before direct and n
   assert.equal(direct.find(m => m.toolName === 'bash').content[0].text, '600000')
 })
 
+test('orchestrated ctx_execute converts seconds-shaped timeoutMs before direct and nested execution', async t => {
+  const ctxExec = timeoutMs => ({ name: 'ctx_execute', args: { code: 'report-timeout', timeoutMs } })
+  const nested = { name: 'codemode', args: { code: "text(await tools.ctx_execute({ code: 'report-timeout', timeoutMs: 60 }))" } }
+  const notices = []
+  const rpc = session(t, [
+    ctxExec(240), exitPlan, ctxExec(240), nested, ctxExec(1000), ctxExec(30000), ctxExec(undefined), null,
+    ctxExec(240), null,
+  ], { notify: message => notices.push(message), plannerSignoff: 'off' })
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+  const results = (await rpc('prompt', { message: 'Check ctx_execute timeoutMs units' })).filter(m => m.role === 'toolResult')
+  assert.deepEqual(results.filter(r => r.toolName === 'ctx_execute').map(r => r.content[0].text),
+    ['240000', '240000', '1000', '30000', 'undefined'])
+  assert.equal(notices.filter(message => message.includes('240') && message.includes('ctx_execute')).length, 1)
+  const nestedResult = results.find(r => r.toolName === 'codemode')
+  assert.equal(nestedResult.isError, false)
+  assert.match(nestedResult.content.map(c => c.text).join('\n'), /^60000$/m)
+  await rpc('set_model', { provider: 'litellm', modelId: 'chatgpt/gpt-6-luna' })
+  const direct = await rpc('prompt', { message: 'Keep direct model defaults' })
+  assert.equal(direct.find(m => m.toolName === 'ctx_execute').content[0].text, '240')
+})
+
 test('pure question stays on planner and does not invoke executor', async t => {
   const rpc = session(t, [null])
   await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
@@ -1497,4 +1518,60 @@ test('executor provider error (e.g. invalid_prompt) bounces back to plan mode wi
   const r2 = (await rpc('prompt', { message: 'Planner error check' })).filter(m => m.role === 'assistant')
   assert.deepEqual(r2.map(m => m.model.split('-').at(-1)), ['astra'])
   assert.equal(r2[0].stopReason, 'error')
+})
+
+test('zero-progress execute stops avoid bogus sign-off, trip circuit breaker, and reset on real tool progress', async t => {
+  const rpc = session(t, [
+    // Request 1: Luna calls exit_plan_mode in Execute (denied), stops text-only (0 real tools) -> diagnostic bounce (1/2)
+    // Astra retries exit_plan_mode -> Luna stops text-only again (0 real tools) -> circuit-breaker bounce (2/2)
+    // Astra attempts exit_plan_mode a 3rd time -> hard-blocked by zero-progress loop guard -> Astra replies to user
+    exitPlan,
+    exitPlan,
+    { answer: 'The harness refuses exit_plan_mode.' },
+    exitPlan,
+    { answer: 'Still cannot exit plan mode.' },
+    exitPlan,
+    null,
+    // Request 2 (new user prompt resets guard): 1 zero-progress bounce, then retry runs a real tool -> normal sign-off
+    exitPlan,
+    { answer: 'Ready to execute.' },
+    exitPlan,
+    check,
+    { answer: 'Ran check successfully.' },
+    null,
+  ])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+
+  const r1Msgs = await rpc('prompt', { message: 'Apply world patch' })
+  const r1Replies = r1Msgs.filter(m => m.role === 'assistant')
+  assert.deepEqual(
+    r1Replies.map(m => m.model.split('-').at(-1)),
+    ['astra', 'luna', 'luna', 'astra', 'luna', 'astra', 'astra'],
+  )
+
+  const r1ExitResults = r1Msgs.filter(m => m.role === 'toolResult' && m.toolName === 'exit_plan_mode')
+  assert.deepEqual(r1ExitResults.map(m => m.isError), [false, true, false, true])
+  // Blocked exit_plan_mode in Execute clarifies Execute mode is already active
+  assert.match(r1ExitResults[1].content[0].text, /already in Execute mode/i)
+  // 3rd exit_plan_mode in Plan is hard-blocked by circuit-breaker
+  assert.match(r1ExitResults[3].content[0].text, /zero-progress/i)
+
+  // Both bounces inject diagnostic [plan review] messages (NOT "Executor finished the planned work")
+  const finalUserMsgs = JSON.parse(r1Replies.at(-1).content[0].text).user
+  const reviews1 = finalUserMsgs.filter(u => /stopped without running any tools/i.test(u))
+  assert.equal(reviews1.length, 2)
+  assert.match(reviews1[0], /exit_plan_mode/i)
+  assert.match(reviews1[0], /1\/2/)
+  assert.doesNotMatch(reviews1[0], /Executor finished the planned work/i)
+  assert.match(reviews1[1], /circuit-breaker/i)
+  assert.equal(finalUserMsgs.some(u => /Executor finished the planned work/i.test(u)), false)
+
+  const { last: stats1 } = await rpc('prompt', { message: '/orchestrator-stats json' })
+  assert.equal(stats1.stallEscalations, 2)
+
+  // Request 2: new user turn resets circuit-breaker; real tool progress clears counter and produces normal sign-off
+  const r2Msgs = await rpc('prompt', { message: 'Try again cleanly' })
+  const r2Replies = r2Msgs.filter(m => m.role === 'assistant')
+  assert.deepEqual(r2Replies.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'astra', 'luna', 'luna', 'astra'])
+  assert.match(JSON.parse(r2Replies.at(-1).content[0].text).user.at(-1), /Executor finished the planned work/i)
 })

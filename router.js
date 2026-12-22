@@ -5,6 +5,7 @@ export const SIGNOFF_CUSTOM_TYPE = 'orchestrator-plan-signoff'
 export const CHECKIN_CUSTOM_TYPE = 'orchestrator-plan-checkin'
 export const DEFAULT_STALL_LIMIT = 5
 export const DEFAULT_CHECKIN_MINUTES = 4
+export const DEFAULT_ZERO_PROGRESS_LIMIT = 2
 export const EXECUTOR_EFFORTS = Object.freeze(['low', 'medium', 'high'])
 export const INITIAL_STATE = Object.freeze({ phase: 'plan', failures: 0, handoffs: 0 })
 export const EDIT_TOOLS = new Set(['edit', 'write', 'apply_patch'])
@@ -80,7 +81,7 @@ Speak as one assistant; do not announce internal role switches unless asked.`
 
 export const PROTOCOL_PROMPT = protocolPrompt()
 
-export function blockReason(phase, toolName, handoffs = 0, maxAttempts = Infinity, input) {
+export function blockReason(phase, toolName, handoffs = 0, maxAttempts = Infinity, input, zeroProgressHandoffs = 0, zeroProgressLimit = DEFAULT_ZERO_PROGRESS_LIMIT) {
   if (phase === 'plan') {
     if (EDIT_TOOLS.has(toolName)) {
       return 'Editing tools are disabled in plan mode. Inspect if needed, then call exit_plan_mode with a plan.'
@@ -89,10 +90,13 @@ export function blockReason(phase, toolName, handoffs = 0, maxAttempts = Infinit
     if (toolName === EXIT_PLAN_TOOL && handoffs >= maxAttempts) {
       return 'Execution limit reached. Summarize progress and remaining blockers.'
     }
+    if (toolName === EXIT_PLAN_TOOL && zeroProgressHandoffs >= zeroProgressLimit) {
+      return 'Zero-progress loop guard triggered: executor stopped without running any tools repeatedly. Do not call exit_plan_mode again; summarize the current state and ask the user how to proceed.'
+    }
     return undefined
   }
   if (toolName === EXIT_PLAN_TOOL) {
-    return 'exit_plan_mode is only available in plan mode. Use request_plan_review to hand back to the planner.'
+    return 'You are ALREADY in Execute mode — Plan mode is already exited. Do NOT call exit_plan_mode; execute the plan directly with edit, write, bash, or ctx_execute (or call request_plan_review only if blocked).'
   }
   if (toolName === 'tool_search') {
     return 'tool_search is only available in plan mode. Use request_plan_review if you need a tool that was not loaded in the plan.'
@@ -206,6 +210,50 @@ export function isUnresolvedSurrender(state, content, results = [], stallLimit =
   return calls.length === 0
 }
 
+function isPolicyDeniedToolResult(result, policyDenials) {
+  if (policyDenials?.has(result.toolCallId)) return true
+  if (result.toolName === EXIT_PLAN_TOOL || result.toolName === REVIEW_TOOL) return true
+  if (result.toolName === 'codemode') {
+    const calls = result.details?.calls ?? []
+    if (calls.length > 0 && calls.every(call => policyDenials?.has(call.id) || call.name === EXIT_PLAN_TOOL || call.name === REVIEW_TOOL)) {
+      return true
+    }
+  }
+  return false
+}
+
+export function executeHandoffProgress(branch, policyDenials) {
+  let executedTools = 0
+  let deniedExitPlan = false
+  if (!Array.isArray(branch)) return { executedTools, deniedExitPlan }
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry = branch[i]
+    const msg = entry?.type === 'message' ? entry.message : entry
+    if (!msg) continue
+    if (msg.role === 'user' && !isDelegateNotice(msg)) break
+    if (msg.role !== 'toolResult') continue
+    if (msg.toolName === EXIT_PLAN_TOOL && !msg.isError && !policyDenials?.has(msg.toolCallId)) break
+    if (msg.toolName === EXIT_PLAN_TOOL && msg.isError) {
+      deniedExitPlan = true
+      continue
+    }
+    if (msg.toolName === 'codemode' && (msg.details?.calls ?? []).some(call => call.name === EXIT_PLAN_TOOL && call.status === 'error')) {
+      deniedExitPlan = true
+    }
+    if (!isPolicyDeniedToolResult(msg, policyDenials)) executedTools++
+  }
+  return { executedTools, deniedExitPlan }
+}
+
+export function isZeroProgressStop(state, content, results = [], options = {}) {
+  const { executedTools = 0, plannerSignoff = true } = options
+  if (!plannerSignoff || state.phase !== 'execute') return false
+  if ((state.failures ?? 0) > 0 || (state.commandFailures ?? 0) > 0) return false
+  if (results.length > 0) return false
+  const calls = content?.filter(part => part.type === 'toolCall') ?? []
+  return calls.length === 0 && executedTools === 0
+}
+
 export function isPlannerSignoff(state, content, results = [], plannerSignoff = true) {
   if (!plannerSignoff || state.phase !== 'execute') return false
   if ((state.failures ?? 0) > 0 || (state.commandFailures ?? 0) > 0) return false
@@ -249,6 +297,7 @@ export function nextState(state, results, policyDenials, standaloneHandoff = tru
       failures: 0,
       handoffs: state.handoffs + 1,
       ...(effort ? { executorEffort: effort } : {}),
+      ...(state.zeroProgressHandoffs > 0 ? { zeroProgressHandoffs: state.zeroProgressHandoffs } : {}),
     }
   }
   if (succeededTool(effective, REVIEW_TOOL, policyDenials)) {
@@ -256,15 +305,22 @@ export function nextState(state, results, policyDenials, standaloneHandoff = tru
   }
   const hasFailure = effective.some(result => isToolFailure(result, policyDenials))
   const hasSuccess = !hasFailure && effective.some(result => !policyDenials?.has(result.toolCallId))
+  const hasExecuted = effective.some(result => !isPolicyDeniedToolResult(result, policyDenials))
   const failures = hasFailure ? state.failures + 1 : (hasSuccess ? 0 : state.failures)
   const commandFailures = nextCommandFailureCount(state, effective, policyDenials)
   if ((hasFailure && failures >= stallLimit) || (commandFailures > (state.commandFailures ?? 0) && commandFailures >= stallLimit)) {
     return { phase: 'plan', failures: 0, handoffs: state.handoffs }
   }
-  if (failures === state.failures && commandFailures === (state.commandFailures ?? 0)) return state
+  const zeroProgressHandoffs = hasExecuted ? 0 : (state.zeroProgressHandoffs ?? 0)
+  if (failures === state.failures
+    && commandFailures === (state.commandFailures ?? 0)
+    && zeroProgressHandoffs === (state.zeroProgressHandoffs ?? 0)) {
+    return state
+  }
   const next = { phase: 'execute', failures, handoffs: state.handoffs }
   if (commandFailures > 0) next.commandFailures = commandFailures
   if (state.executorEffort) next.executorEffort = state.executorEffort
+  if (zeroProgressHandoffs > 0) next.zeroProgressHandoffs = zeroProgressHandoffs
   return next
 }
 

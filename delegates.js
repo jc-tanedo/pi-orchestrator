@@ -10,6 +10,7 @@ const READ_HINT = '(use the `read` tool to open it if you need the details)'
 const INLINE_COMPLETE_HINT = '(complete output included inline below; no need to read the file)'
 const OUTPUT_MARKER = '\nOutput:\n~~~\n'
 const OUTPUT_CLOSE = '\n~~~'
+const RESULT_HINT_RE = /Full result: `([^\n`]+)`\n\(use the `read` tool to open it if you need the details\)/
 const NOTICE_RESULT_RE = /Full result: `([^\n`]+)`\n\(use the `read` tool to open it if you need the details\)(\n\nOutput:\n~~~\n([\s\S]*?)\n~~~)?/g
 
 function safeFence(body) {
@@ -20,6 +21,21 @@ function safeFence(body) {
   return '~'.repeat(Math.max(3, maxRun + 1))
 }
 
+function resolveDelegateBody(details, fallbackPath, readFile) {
+  const filePath = (typeof details.file === 'string' && details.file) || fallbackPath
+  if (filePath) {
+    try {
+      const raw = readFile(filePath).trimEnd()
+      if (raw) return { fullBody: raw, isComplete: true }
+    } catch {}
+  }
+  if (typeof details.preview === 'string') {
+    const trimmed = details.preview.trimEnd()
+    if (trimmed) return { fullBody: trimmed, isComplete: details.previewTruncated === false }
+  }
+  return undefined
+}
+
 export function expandDelegateOutput(event, { maxChars = DEFAULT_DELEGATE_OUTPUT_CHARS, readFile = p => readFileSync(p, 'utf8') } = {}) {
   if (!event || event.isError) return undefined
   if (event.toolName !== 'acp_delegate_wait' && event.toolName !== 'acp_delegate') return undefined
@@ -28,50 +44,54 @@ export function expandDelegateOutput(event, { maxChars = DEFAULT_DELEGATE_OUTPUT
   if (details.status && !TERMINAL_STATUSES.has(details.status)) return undefined
 
   const partIndex = event.content.findIndex(part => part?.type === 'text' && typeof part.text === 'string' && part.text.includes(OUTPUT_MARKER))
-  if (partIndex === -1) return undefined
+  if (partIndex !== -1) {
+    const text = event.content[partIndex].text
+    const markerIndex = text.lastIndexOf(OUTPUT_MARKER)
+    const bodyStart = markerIndex + OUTPUT_MARKER.length
+    const closeIndex = text.lastIndexOf(OUTPUT_CLOSE)
+    if (closeIndex < bodyStart) return undefined
 
-  const text = event.content[partIndex].text
-  const markerIndex = text.lastIndexOf(OUTPUT_MARKER)
-  const bodyStart = markerIndex + OUTPUT_MARKER.length
-  const closeIndex = text.lastIndexOf(OUTPUT_CLOSE)
-  if (closeIndex < bodyStart) return undefined
+    const currentBody = text.slice(bodyStart, closeIndex)
+    const resolved = resolveDelegateBody(details, text.match(RESULT_HINT_RE)?.[1], readFile)
+    if (!resolved || resolved.fullBody.length <= currentBody.length) return undefined
 
-  const currentBody = text.slice(bodyStart, closeIndex)
-  let fullBody
-  let isComplete = false
-  if (typeof details.file === 'string' && details.file) {
-    try {
-      const raw = readFile(details.file).trimEnd()
-      if (raw) {
-        fullBody = raw
-        isComplete = true
-      }
-    } catch {}
-  }
-  if (!fullBody && typeof details.preview === 'string') {
-    const trimmed = details.preview.trimEnd()
-    if (trimmed) {
-      fullBody = trimmed
-      isComplete = details.previewTruncated === false
+    let replacement = resolved.fullBody
+    let completeInline = resolved.isComplete
+    if (resolved.fullBody.length > maxChars) {
+      replacement = resolved.fullBody.slice(0, Math.max(1, maxChars - 1)).trimEnd() + '…'
+      completeInline = false
     }
-  }
-  if (!fullBody || fullBody.length <= currentBody.length) return undefined
 
-  let replacement = fullBody
-  let completeInline = isComplete
-  if (fullBody.length > maxChars) {
-    replacement = fullBody.slice(0, Math.max(1, maxChars - 1)).trimEnd() + '…'
+    let prefix = text.slice(0, markerIndex)
+    if (completeInline && prefix.includes(READ_HINT)) {
+      prefix = prefix.replace(READ_HINT, INLINE_COMPLETE_HINT)
+    }
+    const suffix = text.slice(closeIndex + OUTPUT_CLOSE.length)
+    const fence = safeFence(replacement)
+    const nextText = `${prefix}\nOutput:\n${fence}\n${replacement}\n${fence}${suffix}`
+    return event.content.map((part, idx) => (idx === partIndex ? { ...part, text: nextText } : part))
+  }
+
+  const hintPartIndex = event.content.findIndex(part => part?.type === 'text' && typeof part.text === 'string' && RESULT_HINT_RE.test(part.text))
+  if (hintPartIndex === -1) return undefined
+  const text = event.content[hintPartIndex].text
+  const match = text.match(RESULT_HINT_RE)
+  const resolved = resolveDelegateBody(details, match?.[1], readFile)
+  if (!resolved) return undefined
+
+  let replacement = resolved.fullBody
+  let completeInline = resolved.isComplete
+  if (resolved.fullBody.length > maxChars) {
+    replacement = resolved.fullBody.slice(0, Math.max(1, maxChars - 1)).trimEnd() + '…'
     completeInline = false
   }
-
-  let prefix = text.slice(0, markerIndex)
-  if (completeInline && prefix.includes(READ_HINT)) {
-    prefix = prefix.replace(READ_HINT, INLINE_COMPLETE_HINT)
-  }
-  const suffix = text.slice(closeIndex + OUTPUT_CLOSE.length)
+  const hint = completeInline ? INLINE_COMPLETE_HINT : READ_HINT
   const fence = safeFence(replacement)
-  const nextText = `${prefix}\nOutput:\n${fence}\n${replacement}\n${fence}${suffix}`
-  return event.content.map((part, idx) => (idx === partIndex ? { ...part, text: nextText } : part))
+  const nextText = text.replace(
+    RESULT_HINT_RE,
+    `Full result: \`${match[1]}\`\n${hint}\n\nOutput:\n${fence}\n${replacement}\n${fence}`,
+  )
+  return event.content.map((part, idx) => (idx === hintPartIndex ? { ...part, text: nextText } : part))
 }
 
 function readCachedFile(filePath, readFile, cache) {

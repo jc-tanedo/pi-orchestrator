@@ -18,6 +18,7 @@ import {
   CHECKIN_CUSTOM_TYPE,
   DEFAULT_CHECKIN_MINUTES,
   DEFAULT_STALL_LIMIT,
+  DEFAULT_ZERO_PROGRESS_LIMIT,
   EXECUTOR_EFFORTS,
   EXIT_PLAN_PLAN_DESCRIPTION,
   EXIT_PLAN_TOOL,
@@ -28,6 +29,7 @@ import {
   STALL_CUSTOM_TYPE,
   blockReason,
   capThinkingLevel,
+  executeHandoffProgress,
   exitPlanEffort,
   exitPlanResultText,
   isCheckinDue,
@@ -36,6 +38,7 @@ import {
   isStandaloneHandoff,
   isToolFailure,
   isUnresolvedSurrender,
+  isZeroProgressStop,
   nextState,
   noticeOnly,
   protocolPrompt,
@@ -297,7 +300,7 @@ export default function orchestrator(pi) {
     if (!selected(ctx)) return
     if (!event.parentToolCallId) stats.toolCall(event.toolName)
     const state = branchState(ctx)
-    const reason = blockReason(state.phase, event.toolName, state.handoffs, maxAttempts, event.input)
+    const reason = blockReason(state.phase, event.toolName, state.handoffs, maxAttempts, event.input, state.zeroProgressHandoffs ?? 0)
     if (reason) {
       policyDenials.add(event.toolCallId)
       stats.blocked()
@@ -314,14 +317,26 @@ export default function orchestrator(pi) {
       stats.blocked()
       return { block: true, reason: delegateBlock }
     }
-    // Pi bash takes seconds, even inside codemode. Leave timeoutMs and delegate waits alone.
+    // Pi bash takes seconds, even inside codemode; ctx_execute takes milliseconds. Leave delegate waits alone.
     if (event.toolName === 'bash') {
       const { timeout } = event.input
       if (Number.isSafeInteger(timeout) && timeout >= 10000 && timeout % 1000 === 0) {
         event.input.timeout = timeout / 1000
-        if (!correctedTimeouts.has(timeout)) {
-          correctedTimeouts.add(timeout)
+        const key = `bash:${timeout}`
+        if (!correctedTimeouts.has(key)) {
+          correctedTimeouts.add(key)
           ctx.ui.notify(`Orchestrator interpreted bash timeout ${timeout} as milliseconds and used ${event.input.timeout} seconds.`, 'warning')
+        }
+      }
+    }
+    if (event.toolName === 'ctx_execute') {
+      const { timeoutMs } = event.input
+      if (Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs < 1000) {
+        event.input.timeoutMs = timeoutMs * 1000
+        const key = `ctx_execute:${timeoutMs}`
+        if (!correctedTimeouts.has(key)) {
+          correctedTimeouts.add(key)
+          ctx.ui.notify(`Orchestrator interpreted ctx_execute timeoutMs ${timeoutMs} as seconds and used ${event.input.timeoutMs} ms.`, 'warning')
         }
       }
     }
@@ -388,6 +403,40 @@ export default function orchestrator(pi) {
           customType: STALL_CUSTOM_TYPE,
           display: false,
           content: '[plan review]\nExecutor stopped after unresolved tool failure(s) without calling request_plan_review. Review what failed, recover or revise the plan, or answer the user directly.',
+        }],
+        continue: true,
+      }
+    }
+    const progress = state.phase === 'execute' && event.toolResults.length === 0
+      ? executeHandoffProgress(ctx.sessionManager.getBranch(), policyDenials)
+      : undefined
+    if (progress && isZeroProgressStop(state, content, event.toolResults, {
+      executedTools: progress.executedTools,
+      plannerSignoff,
+    })) {
+      executeStartedAt = null
+      stats.stall()
+      delegates.reset()
+      const zeroProgressHandoffs = (state.zeroProgressHandoffs ?? 0) + 1
+      const next = { phase: 'plan', failures: 0, handoffs: state.handoffs, zeroProgressHandoffs }
+      pi.appendEntry('pi.virtual-model-state', {
+        provider: ctx.model.provider,
+        modelId: ctx.model.id,
+        state: next,
+      })
+      updateStatus(ctx, next)
+      const exitPlanNote = progress.deniedExitPlan
+        ? ' (executor mistakenly tried to call exit_plan_mode while already in Execute mode)'
+        : ''
+      const detail = zeroProgressHandoffs >= DEFAULT_ZERO_PROGRESS_LIMIT
+        ? `Executor stopped without running any tools ${zeroProgressHandoffs} times in a row${exitPlanNote} (circuit-breaker triggered). Further exit_plan_mode handoffs are paused for this request to prevent a zero-progress loop. Summarize the current state and blockers directly for the user instead of calling exit_plan_mode again.`
+        : `Executor stopped without running any tools since exit_plan_mode${exitPlanNote} (consecutive zero-progress handoffs: ${zeroProgressHandoffs}/${DEFAULT_ZERO_PROGRESS_LIMIT}). Do NOT mechanically re-emit the same exit_plan_mode plan—either answer directly if no edits/commands are needed, clarify the concrete first tool action for Execute mode, or ask the user how to proceed.`
+      return {
+        entries: [...event.entries, {
+          type: 'custom_message',
+          customType: STALL_CUSTOM_TYPE,
+          display: false,
+          content: `[plan review]\n${detail}`,
         }],
         continue: true,
       }

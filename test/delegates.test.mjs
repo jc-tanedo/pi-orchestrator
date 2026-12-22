@@ -268,6 +268,67 @@ test('expandDelegateOutput expands truncated delegate results inline from file o
   }), undefined)
 })
 
+test('expandDelegateOutput expands terminal delegate results that omit an inline Output fence', () => {
+  const noFenceText = [
+    'Delegate **planner** (runId `del_sync_nf`) completed (exit 0)',
+    '',
+    'Task: Review plan',
+    '',
+    'Full result: `/tmp/acp-delegate/del_sync_nf.out`',
+    '(use the `read` tool to open it if you need the details)',
+    '',
+  ].join('\n')
+  const fullBody = 'Planner verdict:\n- Fix applied cleanly.\n'
+
+  // Expands from path parsed out of Full result when details.file is absent
+  const expanded = expandDelegateOutput({
+    toolName: 'acp_delegate',
+    isError: false,
+    details: { kind: 'delegate', runId: 'del_sync_nf', status: 'completed' },
+    content: [{ type: 'text', text: noFenceText }],
+  }, {
+    readFile: path => {
+      assert.equal(path, '/tmp/acp-delegate/del_sync_nf.out')
+      return fullBody
+    },
+  })
+  assert.ok(expanded)
+  assert.match(expanded[0].text, /complete output included inline below; no need to read the file/)
+  assert.doesNotMatch(expanded[0].text, /use the `read` tool/)
+  assert.match(expanded[0].text, /Output:\n~~~\nPlanner verdict:\n- Fix applied cleanly\.\n~~~/)
+
+  // Caps oversized body and preserves read hint
+  const huge = 'Z'.repeat(3000)
+  const capped = expandDelegateOutput({
+    toolName: 'acp_delegate_wait',
+    isError: false,
+    details: { kind: 'delegate', runId: 'del_sync_nf', status: 'completed', file: '/tmp/acp-delegate/del_sync_nf.out' },
+    content: [{ type: 'text', text: noFenceText }],
+  }, { maxChars: 1000, readFile: () => huge })
+  assert.ok(capped)
+  assert.match(capped[0].text, /use the `read` tool to open it if you need the details/)
+  assert.ok(capped[0].text.includes('Z'.repeat(999) + '…'))
+
+  // Falls back to details.preview when file cannot be read
+  const fromPreview = expandDelegateOutput({
+    toolName: 'acp_delegate',
+    isError: false,
+    details: { kind: 'delegate', runId: 'del_sync_nf', status: 'completed', preview: 'Preview answer', previewTruncated: false },
+    content: [{ type: 'text', text: noFenceText }],
+  }, { readFile: () => { throw new Error('ENOENT') } })
+  assert.ok(fromPreview)
+  assert.match(fromPreview[0].text, /complete output included inline below/)
+  assert.match(fromPreview[0].text, /Output:\n~~~\nPreview answer\n~~~/)
+
+  // Still running is ignored even if text somehow contains Full result
+  assert.equal(expandDelegateOutput({
+    toolName: 'acp_delegate',
+    isError: false,
+    details: { kind: 'delegate', runId: 'del_sync_nf', status: 'running' },
+    content: [{ type: 'text', text: noFenceText }],
+  }, { readFile: () => fullBody }), undefined)
+})
+
 test('delegate tracker blocks exit_plan_mode once in plan mode while delegates are still pending', () => {
   const tracker = createDelegateTracker()
   assert.equal(tracker.blockReason('plan', EXIT_PLAN_TOOL), undefined)

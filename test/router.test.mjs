@@ -5,6 +5,7 @@ import {
   COMMAND_TOOLS,
   DEFAULT_CHECKIN_MINUTES,
   DEFAULT_STALL_LIMIT,
+  DEFAULT_ZERO_PROGRESS_LIMIT,
   EDIT_TOOLS,
   EXECUTOR_EFFORTS,
   EXIT_PLAN_PLAN_DESCRIPTION,
@@ -18,6 +19,7 @@ import {
   STALL_CUSTOM_TYPE,
   blockReason,
   capThinkingLevel,
+  executeHandoffProgress,
   exitPlanEffort,
   exitPlanResultText,
   isCheckinDue,
@@ -28,6 +30,7 @@ import {
   isStandaloneHandoff,
   isToolFailure,
   isUnresolvedSurrender,
+  isZeroProgressStop,
   nextState,
   noticeOnly,
   protocolPrompt,
@@ -696,4 +699,76 @@ test('stats human report omits redundant per-pair section for single-pair reques
   const multiBeforeTotals = stats.report().split('Session totals')[0]
   assert.match(multiBeforeTotals, /^astra-luna\/high · /m)
   assert.match(multiBeforeTotals, /^astra-sol\/high · /m)
+})
+
+test('zero-progress stop guard clarifies execute identity, tracks handoff progress, and trips circuit breaker', () => {
+  assert.equal(DEFAULT_ZERO_PROGRESS_LIMIT, 2)
+
+  // Clearer exit_plan_mode block message in Execute mode explicitly states Execute is already active
+  const execExitBlock = blockReason('execute', EXIT_PLAN_TOOL, 1, Infinity)
+  assert.match(execExitBlock, /already in Execute mode/i)
+  assert.match(execExitBlock, /Do NOT call exit_plan_mode/i)
+  assert.match(execExitBlock, /request_plan_review/i)
+
+  // Circuit-breaker blocks exit_plan_mode in Plan mode once consecutive zero-progress handoffs reach limit
+  assert.equal(blockReason('plan', EXIT_PLAN_TOOL, 1, Infinity, undefined, 0), undefined)
+  assert.equal(blockReason('plan', EXIT_PLAN_TOOL, 1, Infinity, undefined, 1), undefined)
+  assert.match(blockReason('plan', EXIT_PLAN_TOOL, 2, Infinity, undefined, 2), /zero-progress/i)
+  assert.equal(blockReason('plan', 'read', 2, Infinity, undefined, 2), undefined)
+
+  // executeHandoffProgress counts only non-denied, non-handoff tool results after the latest accepted exit_plan_mode
+  const denials = new Set(['d_exit', 'd_search', 'cm_denied/1'])
+  const baseBranch = [
+    { type: 'message', message: { role: 'user', content: 'Do task' } },
+    { type: 'message', message: { role: 'toolResult', toolCallId: 'old_read', toolName: 'read', isError: false } },
+    { type: 'message', message: { role: 'toolResult', toolCallId: 'exit_1', toolName: EXIT_PLAN_TOOL, isError: false } },
+  ]
+  assert.deepEqual(executeHandoffProgress(baseBranch, denials), { executedTools: 0, deniedExitPlan: false })
+
+  const onlyDeniedExit = [
+    ...baseBranch,
+    { type: 'message', message: { role: 'toolResult', toolCallId: 'd_exit', toolName: EXIT_PLAN_TOOL, isError: true } },
+    { type: 'message', message: { role: 'toolResult', toolCallId: 'd_search', toolName: 'tool_search', isError: true } },
+    {
+      type: 'message',
+      message: {
+        role: 'toolResult',
+        toolCallId: 'cm_denied',
+        toolName: 'codemode',
+        isError: true,
+        details: { calls: [{ id: 'cm_denied/1', name: EXIT_PLAN_TOOL, status: 'error' }] },
+      },
+    },
+  ]
+  assert.deepEqual(executeHandoffProgress(onlyDeniedExit, denials), { executedTools: 0, deniedExitPlan: true })
+
+  const withRealTool = [
+    ...onlyDeniedExit,
+    { type: 'message', message: { role: 'toolResult', toolCallId: 'real_bash', toolName: 'bash', isError: false } },
+  ]
+  assert.deepEqual(executeHandoffProgress(withRealTool, denials), { executedTools: 1, deniedExitPlan: true })
+
+  // isZeroProgressStop fires only on clean Execute text-only stops with 0 executed tools when plannerSignoff is on
+  const textOnly = [{ type: 'text', text: 'Harness still refuses plan handoff.' }]
+  const withToolCall = [{ type: 'toolCall', name: 'bash', arguments: { command: 'ls' } }]
+  assert.equal(isZeroProgressStop({ phase: 'execute', failures: 0, handoffs: 1 }, textOnly, [], { executedTools: 0, plannerSignoff: true }), true)
+  assert.equal(isZeroProgressStop({ phase: 'execute', failures: 0, handoffs: 1 }, textOnly, [], { executedTools: 1, plannerSignoff: true }), false)
+  assert.equal(isZeroProgressStop({ phase: 'execute', failures: 0, handoffs: 1 }, textOnly, [], { executedTools: 0, plannerSignoff: false }), false)
+  assert.equal(isZeroProgressStop({ phase: 'execute', failures: 1, handoffs: 1 }, textOnly, [], { executedTools: 0, plannerSignoff: true }), false)
+  assert.equal(isZeroProgressStop({ phase: 'execute', failures: 0, handoffs: 1 }, withToolCall, [], { executedTools: 0, plannerSignoff: true }), false)
+  assert.equal(isZeroProgressStop({ phase: 'plan', failures: 0, handoffs: 1 }, textOnly, [], { executedTools: 0, plannerSignoff: true }), false)
+
+  // nextState preserves zeroProgressHandoffs into execute and clears it once Execute runs a real tool
+  const planAfterZero = { phase: 'plan', failures: 0, handoffs: 1, zeroProgressHandoffs: 1 }
+  const retryExec = nextState(planAfterZero, [{ toolCallId: 'e2', toolName: EXIT_PLAN_TOOL, isError: false }], denials)
+  assert.deepEqual(retryExec, { phase: 'execute', failures: 0, handoffs: 2, zeroProgressHandoffs: 1 })
+
+  // Policy denial in Execute does NOT clear zeroProgressHandoffs
+  const stillZero = nextState(retryExec, [{ toolCallId: 'd_exit', toolName: EXIT_PLAN_TOOL, isError: true }], denials)
+  assert.deepEqual(stillZero, retryExec)
+
+  // Any real non-denied tool call clears zeroProgressHandoffs
+  const progressed = nextState(retryExec, [{ toolCallId: 'real_1', toolName: 'bash', isError: false }], denials)
+  assert.deepEqual(progressed, { phase: 'execute', failures: 0, handoffs: 2 })
+  assert.equal('zeroProgressHandoffs' in progressed, false)
 })
