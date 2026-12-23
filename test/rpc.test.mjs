@@ -1250,6 +1250,7 @@ test('orchestrator-tune-plugins checks, confirms, and applies recommended plugin
   assert.deepEqual(settings.contextMode.excludeTools, ['codemode'])
   const bili = JSON.parse(readFileSync(join(biliDir, 'billion-context.json'), 'utf8'))
   assert.equal(bili.compress.nudgeGrowthTokens, 130000)
+  assert.equal(bili.compress.reconcile, 'off')
   assert.equal(bili.pi.subagents.displayUsage, 'merged')
 
   // Second run reports already optimal

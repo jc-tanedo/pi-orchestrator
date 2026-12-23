@@ -44,7 +44,7 @@ test('planPluginTuning detects installed plugins, computes minimal recommended c
 
   const plan = planPluginTuning({ agentDir, homeDir, activeTools: [] })
   assert.equal(plan.errors.length, 0)
-  assert.equal(plan.changes.length, 5)
+  assert.equal(plan.changes.length, 6)
   assert.equal(plan.advisories.some(a => /pi-cache-optimizer/i.test(a)), true)
 
   const summary = formatTuningSummary(plan)
@@ -52,6 +52,7 @@ test('planPluginTuning detects installed plugins, computes minimal recommended c
   assert.match(summary, /contextMode\.excludeTools/)
   assert.match(summary, /compaction\.enabled/)
   assert.match(summary, /compress\.nudgeGrowthTokens/)
+  assert.match(summary, /compress\.reconcile/)
   assert.match(summary, /pi\.subagents\.displayUsage/)
 
   const result = applyPluginTuning(plan)
@@ -68,6 +69,7 @@ test('planPluginTuning detects installed plugins, computes minimal recommended c
 
   const nextBili = JSON.parse(readFileSync(join(biliDir, 'billion-context.json'), 'utf8'))
   assert.equal(nextBili.compress.nudgeGrowthTokens, RECOMMENDED_NUDGE_GROWTH_TOKENS)
+  assert.equal(nextBili.compress.reconcile, 'off')
   assert.equal(nextBili.pi.subagents.displayUsage, 'merged')
   assert.deepEqual(nextBili.pi.subagents.agents, { reviewer: { model: 'x' } })
 
@@ -94,7 +96,7 @@ test('planPluginTuning skips uninstalled plugins and respects nudgeGrowthTokens 
   const biliDir = join(homeDir, '.config', 'billion-context')
   mkdirSync(biliDir, { recursive: true })
   writeFileSync(join(biliDir, 'billion-context.json'), JSON.stringify({
-    compress: { nudgeGrowthTokens: 120000 },
+    compress: { nudgeGrowthTokens: 120000, reconcile: 'off' },
     pi: { subagents: { displayUsage: 'merged' } },
   }, null, 2))
   writeFileSync(join(agentDir, 'settings.json'), JSON.stringify({
@@ -126,7 +128,7 @@ test('planPluginTuning syncs backing model context/output limits to billion-cont
   }, null, 2))
   writeFileSync(join(biliDir, 'billion-context.json'), JSON.stringify({
     providers: {},
-    compress: { nudgeGrowthTokens: 130000 },
+    compress: { nudgeGrowthTokens: 130000, reconcile: 'off' },
     pi: { subagents: { displayUsage: 'merged' } },
   }, null, 2))
 

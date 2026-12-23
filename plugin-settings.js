@@ -145,13 +145,14 @@ export function planPluginTuning({ agentDir, homeDir, activeTools = [], modelLim
       const bili = structuredClone(biliRes.data)
       let biliDirty = false
 
-      const compress = isPlainObject(bili.compress) ? bili.compress : {}
+      const compress = isPlainObject(bili.compress) ? { ...bili.compress } : {}
       const currentNudge = compress.nudgeGrowthTokens
       const alreadyTuned = typeof currentNudge === 'number'
         && currentNudge >= MIN_TUNED_NUDGE_TOKENS
         && currentNudge <= MAX_TUNED_NUDGE_TOKENS
       if (!alreadyTuned) {
-        bili.compress = { ...compress, nudgeGrowthTokens: RECOMMENDED_NUDGE_GROWTH_TOKENS }
+        compress.nudgeGrowthTokens = RECOMMENDED_NUDGE_GROWTH_TOKENS
+        bili.compress = compress
         biliDirty = true
         changes.push({
           file: biliConfigPath,
@@ -159,6 +160,19 @@ export function planPluginTuning({ agentDir, homeDir, activeTools = [], modelLim
           from: currentNudge,
           to: RECOMMENDED_NUDGE_GROWTH_TOKENS,
           reason: 'avoid frequent 50k planner cache busts while compressing before 272k output-token clamps',
+        })
+      }
+      if (compress.reconcile !== 'off') {
+        const prevReconcile = compress.reconcile
+        compress.reconcile = 'off'
+        bili.compress = compress
+        biliDirty = true
+        changes.push({
+          file: biliConfigPath,
+          key: 'compress.reconcile',
+          from: prevReconcile,
+          to: 'off',
+          reason: 'prevent cross-model toolCallId drift from stretching old fold blocks over recent edits',
         })
       }
 
