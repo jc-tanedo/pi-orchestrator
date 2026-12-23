@@ -16,11 +16,13 @@ const normalizeExecutorEffort = value => (EXECUTOR_EFFORTS.includes(value) ? val
 const VERIFICATION_GUIDANCE = 'For a clear in-scope verification failure (lint, type error, command typo or wrong timeout units), make one local correction and rerun the failed gate once. Preserve scope, coverage, assertions and safeguards. Call request_plan_review immediately for an unclear cause, a design decision, a plan conflict or an explicit re-plan trigger, and if the retry fails.'
 
 export const EXIT_PLAN_PLAN_DESCRIPTION = 'Prescriptive, self-contained execution plan grounded in inspected code—not a rephrase of the user request and never an "inspect files and implement" or read-only bounce handoff solely to return via request_plan_review. Use 1-2 sentences only for mechanical operations, no-edit previews/demos, or edits whose exact files, symbols, changes, and verification commands are already spelled out earlier in context (approving high-level Q&A or direction does not qualify). On scheduled check-in [plan review] turns where the concrete plan is already in context, use a terse delta handoff (remaining steps and any course-corrections) instead of restating unchanged sections. For code changes, bug fixes, or refactors, specify exact target files and symbols, chosen design and invariants, ordered concrete edits (including key edge cases and tests), exact fail-fast verification commands covering every touched package/workspace with expected outcomes, pitfalls/non-goals, and a "Re-plan if:" list. Reserve "Re-plan if" for scope changes, missing decisions, invalid assumptions or unresolved failures. Leave routine verification corrections to Execute. Resolve blocking read-only prerequisites (versions, registry/API lookups, schemas) in Plan mode first rather than embedding them as step 1 of Execute. For investigative or conditional ops ("check/diagnose X and fix if wrong"), confirm endpoints, credentials, actual state, and root cause in Plan mode first—never hand off an open-ended "check and fix if needed" plan.'
-export function exitPlanResultText(plannerSignoff = true) {
+export function exitPlanResultText(plannerSignoff = true, { zeroProgressRetry = false } = {}) {
   const completionClause = plannerSignoff
     ? 'verify every planned requirement and final-reply caveat is covered, and return a brief factual summary of changes and verification results (control returns to Plan mode for final verification and user reply).'
     : 'verify every planned requirement and final-reply caveat is covered, and reply directly to the user when complete.'
-  return `Plan mode is now off. Treat the plan above as authoritative—follow its chosen approach, edits, and invariants in order, run its exact verification commands (never dismissing a failing gate as pre-existing without verifying against HEAD), ${completionClause} ${VERIFICATION_GUIDANCE} Call request_plan_review before editing if a non-trivial coding plan is too high-level (missing concrete target files/symbols, design/API choices, or verification commands), or if you hit a blocker, need a decision, find codebase reality contradicts the plan, or trigger a "Re-plan if" condition. Never reply to the user that the planned task could not be completed without first calling request_plan_review.`
+  const base = `Plan mode is now off. Treat the plan above as authoritative—follow its chosen approach, edits, and invariants in order, run its exact verification commands (never dismissing a failing gate as pre-existing without verifying against HEAD), ${completionClause} ${VERIFICATION_GUIDANCE} Call request_plan_review before editing if a non-trivial coding plan is too high-level (missing concrete target files/symbols, design/API choices, or verification commands), or if you hit a blocker, need a decision, find codebase reality contradicts the plan, or trigger a "Re-plan if" condition. Never reply to the user that the planned task could not be completed without first calling request_plan_review.`
+  if (!zeroProgressRetry) return base
+  return `[EXECUTE MODE ACTIVE — PLANNER DIRECTIVE] The planner reviewed your previous message and resolved any open questions or sign-off gaps; no further user confirmation is pending. Do NOT stop with a text-only reply or ask the user to confirm again—immediately execute the first tool call from the plan above (or call request_plan_review if genuinely blocked).\n\n${base}`
 }
 export const EXIT_PLAN_RESULT_TEXT = exitPlanResultText(true)
 export const REVIEW_TOOL_DESCRIPTION = 'Executor only: call alone to return control to plan mode on a blocker, missing decision, underspecified high-level coding plan, assumption mismatch, unresolved verification failure, or Re-plan trigger.'
@@ -243,6 +245,31 @@ export function executeHandoffProgress(branch, policyDenials) {
     if (!isPolicyDeniedToolResult(msg, policyDenials)) executedTools++
   }
   return { executedTools, deniedExitPlan }
+}
+
+const ZERO_PROGRESS_MARKER = 'Executor stopped without running any tools'
+const THINKING_PART_TYPES = new Set(['thinking', 'redacted_thinking'])
+
+function isZeroProgressReviewMessage(message) {
+  if (!message || message.role !== 'custom' || message.customType !== STALL_CUSTOM_TYPE) return false
+  return resultText(message.content).includes(ZERO_PROGRESS_MARKER)
+}
+
+export function stripZeroProgressThinking(messages) {
+  if (!Array.isArray(messages) || messages.length < 2) return undefined
+  let changed = false
+  const next = messages.slice()
+  for (let i = 1; i < next.length; i++) {
+    if (!isZeroProgressReviewMessage(next[i])) continue
+    const prev = next[i - 1]
+    if (!prev || prev.role !== 'assistant' || !Array.isArray(prev.content)) continue
+    if (!prev.content.some(part => THINKING_PART_TYPES.has(part?.type))) continue
+    const filtered = prev.content.filter(part => !THINKING_PART_TYPES.has(part?.type))
+    if (filtered.length === 0) continue
+    next[i - 1] = { ...prev, content: filtered }
+    changed = true
+  }
+  return changed ? next : undefined
 }
 
 export function isZeroProgressStop(state, content, results = [], options = {}) {

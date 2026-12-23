@@ -169,13 +169,20 @@ export default function fakeModels(pi) {
         user: context.messages
           .filter(m => m.role === 'user')
           .flatMap(m => typeof m.content === 'string' ? [m.content] : m.content.filter(c => c.type === 'text').map(c => c.text)),
+        assistantThinking: context.messages
+          .filter(m => m.role === 'assistant')
+          .flatMap(m => Array.isArray(m.content) ? m.content.filter(c => c.type === 'thinking').map(c => c.thinking) : []),
       })
-      const content = [{ type: 'text', text }, ...actions.map((action, index) => ({
-        type: 'toolCall',
-        id: 'call_' + step + '_' + index,
-        name: action.name,
-        arguments: action.args,
-      }))]
+      const content = [
+        ...(stepData?.thinking ? [{ type: 'thinking', thinking: stepData.thinking }] : []),
+        { type: 'text', text },
+        ...actions.map((action, index) => ({
+          type: 'toolCall',
+          id: 'call_' + step + '_' + index,
+          name: action.name,
+          arguments: action.args,
+        })),
+      ]
       const usageInput = priced ? 10_000 : 1
       const usageOutput = priced ? 1_000 : 1
       const usageCacheRead = priced ? 30_000 : 3

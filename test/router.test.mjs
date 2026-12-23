@@ -35,6 +35,7 @@ import {
   noticeOnly,
   protocolPrompt,
   stallReason,
+  stripZeroProgressThinking,
 } from '../router.js'
 import { createStats } from '../stats.js'
 
@@ -771,4 +772,64 @@ test('zero-progress stop guard clarifies execute identity, tracks handoff progre
   const progressed = nextState(retryExec, [{ toolCallId: 'real_1', toolName: 'bash', isError: false }], denials)
   assert.deepEqual(progressed, { phase: 'execute', failures: 0, handoffs: 2 })
   assert.equal('zeroProgressHandoffs' in progressed, false)
+})
+
+test('zero-progress retry handoff text and stripZeroProgressThinking break executor confirmation anchoring', () => {
+  // Default exitPlanResultText is unchanged; retry mode prepends explicit directive
+  assert.equal(exitPlanResultText(true), EXIT_PLAN_RESULT_TEXT)
+  assert.doesNotMatch(exitPlanResultText(true), /EXECUTE MODE ACTIVE — PLANNER DIRECTIVE/)
+  const retryOn = exitPlanResultText(true, { zeroProgressRetry: true })
+  assert.match(retryOn, /\[EXECUTE MODE ACTIVE — PLANNER DIRECTIVE\]/)
+  assert.match(retryOn, /no further user confirmation is pending/i)
+  assert.match(retryOn, /immediately execute the first tool call/i)
+  assert.ok(retryOn.endsWith(EXIT_PLAN_RESULT_TEXT))
+  const retryOff = exitPlanResultText(false, { zeroProgressRetry: true })
+  assert.match(retryOff, /\[EXECUTE MODE ACTIVE — PLANNER DIRECTIVE\]/)
+  assert.ok(retryOff.endsWith(exitPlanResultText(false)))
+
+  // stripZeroProgressThinking strips thinking/redacted_thinking ONLY on assistant messages right before zero-progress reviews
+  const normalAssistant = {
+    role: 'assistant',
+    content: [
+      { type: 'thinking', thinking: '**Normal work**', thinkingSignature: 'sig_ok' },
+      { type: 'text', text: 'Working on it.' },
+    ],
+  }
+  const zeroStopAssistant = {
+    role: 'assistant',
+    content: [
+      { type: 'thinking', thinking: '**Awaiting user input**', thinkingSignature: 'sig_stale' },
+      { type: 'redacted_thinking', data: 'enc' },
+      { type: 'text', text: 'Please confirm before I proceed.' },
+    ],
+  }
+  const zeroReview = {
+    role: 'custom',
+    customType: STALL_CUSTOM_TYPE,
+    content: '[plan review]\nExecutor stopped without running any tools since exit_plan_mode (consecutive zero-progress handoffs: 1/2).',
+  }
+  const failureStallReview = {
+    role: 'custom',
+    customType: STALL_CUSTOM_TYPE,
+    content: '[plan review]\n5 consecutive executor tool rounds failed.',
+  }
+  const signoffReview = {
+    role: 'custom',
+    customType: SIGNOFF_CUSTOM_TYPE,
+    content: '[plan review]\nExecutor finished the planned work.',
+  }
+
+  // No zero-progress review -> undefined (no-op)
+  assert.equal(stripZeroProgressThinking([normalAssistant, failureStallReview]), undefined)
+  assert.equal(stripZeroProgressThinking([normalAssistant, signoffReview]), undefined)
+
+  // Strips thinking on zeroStopAssistant while leaving normalAssistant untouched
+  const stripped = stripZeroProgressThinking([normalAssistant, failureStallReview, zeroStopAssistant, zeroReview])
+  assert.ok(stripped)
+  assert.equal(stripped[0], normalAssistant)
+  assert.deepEqual(stripped[2].content, [{ type: 'text', text: 'Please confirm before I proceed.' }])
+
+  // Never empties a thinking-only assistant content array
+  const thinkingOnly = { role: 'assistant', content: [{ type: 'thinking', thinking: 'only' }] }
+  assert.equal(stripZeroProgressThinking([thinkingOnly, zeroReview]), undefined)
 })

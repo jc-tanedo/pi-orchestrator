@@ -43,6 +43,7 @@ import {
   noticeOnly,
   protocolPrompt,
   stallReason,
+  stripZeroProgressThinking,
 } from './router.js'
 import { createStats } from './stats.js'
 
@@ -235,10 +236,11 @@ export default function orchestrator(pi) {
       if (isStandaloneHandoff(latestAssistant(ctx)?.content) !== true) {
         return { content: [{ type: 'text', text: 'Handoff tools must be the only tool call in an assistant response.' }], details: {}, isError: true }
       }
+      const zeroProgressRetry = (branchState(ctx).zeroProgressHandoffs ?? 0) > 0
       return {
         content: [{
           type: 'text',
-          text: exitPlanResultText(plannerSignoff),
+          text: exitPlanResultText(plannerSignoff, { zeroProgressRetry }),
         }],
         details: {},
       }
@@ -345,12 +347,17 @@ export default function orchestrator(pi) {
   pi.on('context', (event, ctx) => {
     if (!selected(ctx) || !Array.isArray(event.messages)) return
     let changed = false
-    const messages = event.messages.map(message => {
+    let messages = event.messages.map(message => {
       const expanded = expandDelegateNoticeMessage(message, { cache: noticeCache })
       if (!expanded) return message
       changed = true
       return expanded
     })
+    const stripped = stripZeroProgressThinking(messages)
+    if (stripped) {
+      messages = stripped
+      changed = true
+    }
     if (changed) return { messages }
   })
 
@@ -430,7 +437,7 @@ export default function orchestrator(pi) {
         : ''
       const detail = zeroProgressHandoffs >= DEFAULT_ZERO_PROGRESS_LIMIT
         ? `Executor stopped without running any tools ${zeroProgressHandoffs} times in a row${exitPlanNote} (circuit-breaker triggered). Further exit_plan_mode handoffs are paused for this request to prevent a zero-progress loop. Summarize the current state and blockers directly for the user instead of calling exit_plan_mode again.`
-        : `Executor stopped without running any tools since exit_plan_mode${exitPlanNote} (consecutive zero-progress handoffs: ${zeroProgressHandoffs}/${DEFAULT_ZERO_PROGRESS_LIMIT}). Do NOT mechanically re-emit the same exit_plan_mode plan—either answer directly if no edits/commands are needed, clarify the concrete first tool action for Execute mode, or ask the user how to proceed.`
+        : `Executor stopped without running any tools since exit_plan_mode${exitPlanNote} (consecutive zero-progress handoffs: ${zeroProgressHandoffs}/${DEFAULT_ZERO_PROGRESS_LIMIT}). Do NOT mechanically re-emit the same exit_plan_mode plan. If the executor stopped to ask the user a confirmation/decision question, either ask the user directly (if genuinely needed) or explicitly answer and override that question in the revised plan—do not ignore it. If only read-only checks remain, run them directly in Plan mode instead of calling exit_plan_mode; otherwise specify the concrete first tool call for Execute mode.`
       return {
         entries: [...event.entries, {
           type: 'custom_message',
@@ -456,7 +463,7 @@ export default function orchestrator(pi) {
           type: 'custom_message',
           customType: SIGNOFF_CUSTOM_TYPE,
           display: false,
-          content: '[plan review]\nExecutor finished the planned work. Verify the results and diff against the plan, then write the final reply to the user (or call exit_plan_mode if anything was missed). Do not re-run verification commands whose passing output is already visible in the executor\'s tool results above unless something looks incomplete or inconsistent.',
+          content: '[plan review]\nExecutor finished the planned work. Verify the results and diff against the plan, then write the final reply to the user (or call exit_plan_mode only if edits or mutating actions were missed). If only quick read-only verification checks were missed, run them directly in Plan mode instead of calling exit_plan_mode. Do not re-run verification commands whose passing output is already visible in the executor\'s tool results above unless something looks incomplete or inconsistent.',
         }],
         continue: true,
       }

@@ -1575,3 +1575,42 @@ test('zero-progress execute stops avoid bogus sign-off, trip circuit breaker, an
   assert.deepEqual(r2Replies.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'astra', 'luna', 'luna', 'astra'])
   assert.match(JSON.parse(r2Replies.at(-1).content[0].text).user.at(-1), /Executor finished the planned work/i)
 })
+
+test('zero-progress retry sends planner directive, strips stale thinking anchor, and sign-off keeps read-only checks in plan mode', async t => {
+  const rpc = session(t, [
+    // Astra hands off -> Luna emits stale confirmation-seeking thinking + text (0 tools) -> bounce 1/2
+    // Astra retries exit_plan_mode -> retry toolResult includes directive AND context strips Luna's stale thinking
+    // Luna inspects context (null -> JSON payload) or runs check, then finishes -> sign-off tells Astra to run read-only checks in Plan mode
+    exitPlan,
+    { thinking: '**Awaiting user confirmation**', answer: 'Please confirm before I proceed.' },
+    exitPlan,
+    { ...check, thinking: '**Executing first tool**' },
+    null,
+    null,
+  ])
+  await rpc('set_model', { provider: 'orchestrator', modelId: 'astra-luna' })
+
+  const msgs = await rpc('prompt', { message: 'Run deployment' })
+  const exitResults = msgs.filter(m => m.role === 'toolResult' && m.toolName === 'exit_plan_mode')
+  assert.equal(exitResults.length, 2)
+  assert.doesNotMatch(exitResults[0].content[0].text, /EXECUTE MODE ACTIVE — PLANNER DIRECTIVE/)
+  assert.match(exitResults[1].content[0].text, /\[EXECUTE MODE ACTIVE — PLANNER DIRECTIVE\]/)
+  assert.match(exitResults[1].content[0].text, /no further user confirmation is pending/i)
+
+  const replies = msgs.filter(m => m.role === 'assistant')
+  assert.deepEqual(replies.map(m => m.model.split('-').at(-1)), ['astra', 'luna', 'astra', 'luna', 'luna', 'astra'])
+
+  // Luna's post-retry turn sees its normal thinking from the executed tool turn, NOT the stripped zero-progress thinking
+  const lunaPayload = JSON.parse(replies[4].content[0].text)
+  assert.equal(lunaPayload.assistantThinking.includes('**Awaiting user confirmation**'), false)
+  assert.equal(lunaPayload.assistantThinking.includes('**Executing first tool**'), true)
+
+  // Bounce-1 review and final sign-off both include the tightened guidance
+  const astraPayload = JSON.parse(replies[5].content[0].text)
+  const bounceReview = astraPayload.user.find(u => /stopped without running any tools/i.test(u))
+  assert.match(bounceReview, /confirmation\/decision question/i)
+  assert.match(bounceReview, /read-only checks remain, run them directly in Plan mode/i)
+  const signoffMsg = astraPayload.user.at(-1)
+  assert.match(signoffMsg, /Executor finished the planned work/i)
+  assert.match(signoffMsg, /quick read-only verification checks were missed, run them directly in Plan mode/i)
+})
