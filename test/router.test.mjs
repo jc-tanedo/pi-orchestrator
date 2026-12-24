@@ -833,3 +833,18 @@ test('zero-progress retry handoff text and stripZeroProgressThinking break execu
   const thinkingOnly = { role: 'assistant', content: [{ type: 'thinking', thinking: 'only' }] }
   assert.equal(stripZeroProgressThinking([thinkingOnly, zeroReview]), undefined)
 })
+
+test('protocol prompt and exit_plan_mode instruct multi-file parallel edit/read batching', () => {
+  for (const prompt of [PROTOCOL_PROMPT, protocolPrompt({ hasCodemode: false, hasDelegateTool: false })]) {
+    assert.match(prompt, /Batch independent read calls across files in a single turn/i)
+    assert.match(prompt, /grouped into multi-file batches\/waves of independent test and source files/i)
+    const execute = prompt.split('- Execute mode:')[1]
+    assert.match(execute, /emit independent read, edit, and write tool calls across separate files in parallel in a single turn/i)
+    assert.match(execute, /disjoint hunks in the same file into one edit/i)
+  }
+  assert.match(PROTOCOL_PROMPT.split('- Execute mode:')[1], /parallel top-level edit\/write calls over codemode JS wrappers/i)
+  assert.doesNotMatch(protocolPrompt({ hasCodemode: false }), /codemode JS wrappers/i)
+  assert.match(EXIT_PLAN_PLAN_DESCRIPTION, /grouped into multi-file batches\/waves of independent files/i)
+  assert.match(EXIT_PLAN_RESULT_TEXT, /Batch independent read, edit, and write tool calls across separate files into a single turn/i)
+  assert.match(EXIT_PLAN_RESULT_TEXT, /disjoint hunks in one file via edit's edits array/i)
+})
